@@ -1,0 +1,566 @@
+"""GameFocusBoss 主程序入口：系统托盘、前台监控、防打扰与老板键调度。"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import logging
+import os
+import signal
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox
+from typing import Any
+
+import pystray
+from PIL import Image, ImageDraw
+
+from audio_helper import AudioController
+from config_manager import (
+    clear_recovery_state,
+    load_config,
+    load_recovery_state,
+    save_config,
+    save_recovery_state,
+)
+from gui import SettingsWindow
+from win32_helper import (
+    IS_WINDOWS,
+    GlobalHotkeyListener,
+    WinKeyBlocker,
+    find_windows_by_processes,
+    focus_disguise_process,
+    get_english_us_hkl,
+    get_foreground_window_info,
+    get_window_hkl,
+    hide_window,
+    is_window_valid,
+    play_beep,
+    show_and_focus_window,
+    show_desktop,
+    switch_window_hkl,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("GameFocusBoss")
+
+
+def _make_tray_icon(state: str = "idle") -> Image.Image:
+    """生成清晰的红/绿/黄状态托盘图标（无需外部 ico 文件）。"""
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    colors = {
+        "idle": ("#16a34a", "#dcfce7"),    # 绿色：待机监控
+        "focus": ("#dc2626", "#fee2e2"),   # 红色：防打扰已激活
+        "hidden": ("#d97706", "#fef3c7"),  # 琥珀色：老板键隐藏中
+    }
+    fg, bg = colors.get(state, colors["idle"])
+
+    draw.ellipse((4, 4, size - 4, size - 4), fill=fg, outline=bg, width=4)
+    # 中心简易盾牌/手柄符号点缀
+    draw.rounded_rectangle((20, 22, 44, 42), radius=6, fill=bg)
+    draw.ellipse((24, 27, 30, 33), fill=fg)
+    draw.ellipse((34, 27, 40, 33), fill=fg)
+    return img
+
+
+class AppController:
+    """核心业务逻辑控制器（线程安全）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.config: dict[str, Any] = load_config()
+        self.audio = AudioController()
+
+        self.manual_focus_override: bool = False
+        self.game_foreground_active: bool = False
+        self.active_game_name: str = ""
+        self._saved_ime_hkl: dict[int, int] = {}
+        self._active_game_hwnd: int = 0
+        self._en_us_hkl: int = get_english_us_hkl() if IS_WINDOWS else 0
+
+        # {hwnd: {"pid": int, "proc_name": str, "title": str, "muted": bool}}
+        self.hidden_windows: dict[int, dict[str, Any]] = {}
+
+        self._stop_event = threading.Event()
+        self._poll_thread: threading.Thread | None = None
+        self._tray: pystray.Icon | None = None
+        self._root: tk.Tk | None = None
+        self._settings_win: SettingsWindow | None = None
+        self._shutting_down = False
+        self._last_tray_state = ""
+
+        self._win_blocker = WinKeyBlocker(should_block=self.should_block_win_key)
+        self._hotkey_listener = GlobalHotkeyListener(on_trigger=self.toggle_boss_key)
+
+    def attach_ui(self, root: tk.Tk, settings_win: SettingsWindow) -> None:
+        self._root = root
+        self._settings_win = settings_win
+
+    def audio_available(self) -> bool:
+        return self.audio.available
+
+    def is_focus_active(self) -> bool:
+        with self._lock:
+            return bool(self.manual_focus_override or self.game_foreground_active)
+
+    def should_block_win_key(self) -> bool:
+        with self._lock:
+            if not self.config.get("block_win_key", True):
+                return False
+            return bool(self.manual_focus_override or self.game_foreground_active)
+
+    def hidden_count(self) -> int:
+        with self._lock:
+            return len(self.hidden_windows)
+
+    def start(self) -> tuple[bool, str]:
+        """启动监控线程、键盘钩子与全局快捷键，并尝试恢复上次遗留的隐藏窗口。"""
+        self._recover_orphaned_windows()
+        self._win_blocker.start()
+        ok, err = self._hotkey_listener.start(
+            str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
+        )
+
+        self._stop_event.clear()
+        self._poll_thread = threading.Thread(
+            target=self._poll_loop, name="ForegroundMonitorThread", daemon=True
+        )
+        self._poll_thread.start()
+        self._update_tray_icon(force=True)
+        return ok, err
+
+    def apply_config(self, new_config: dict[str, Any]) -> tuple[bool, str]:
+        """保存并立即应用新配置。"""
+        with self._lock:
+            old_hotkey = self.config.get("boss_hotkey")
+            self.config = dict(new_config)
+            save_config(self.config)
+            new_hotkey = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
+
+        ok, err = True, ""
+        if new_hotkey != old_hotkey:
+            ok, err = self._hotkey_listener.start(new_hotkey)
+
+        self._update_tray_icon(force=True)
+        self._notify_ui_refresh()
+        return ok, err
+
+    def set_manual_focus(self, enabled: bool) -> None:
+        with self._lock:
+            prev = self.is_focus_active()
+            self.manual_focus_override = bool(enabled)
+            now = self.is_focus_active()
+
+        if now != prev and self.config.get("focus_beep", False):
+            play_beep(960 if now else 620, 70)
+
+        self._update_tray_icon()
+        self._notify_ui_refresh()
+
+    def toggle_boss_key(self) -> None:
+        """老板键核心逻辑：若已有隐藏窗口则全部恢复，否则隐藏目标游戏窗口。"""
+        with self._lock:
+            has_hidden = bool(self.hidden_windows)
+
+        if has_hidden:
+            self.restore_all_hidden()
+        else:
+            self.hide_target_games()
+
+    def hide_target_games(self) -> int:
+        """隐藏所有匹配目标进程列表的可见游戏窗口，并按需静音与切换焦点。"""
+        with self._lock:
+            targets = set(self.config.get("target_processes", []))
+            mute_on_hide = bool(self.config.get("mute_on_hide", True))
+            switch_disguise = bool(self.config.get("switch_to_disguise", False))
+            disguise_mode = str(self.config.get("disguise_mode", "desktop"))
+            disguise_proc = str(self.config.get("disguise_process", "")).strip()
+
+        wins = find_windows_by_processes(
+            targets, visible_only=True, exclude_pid=os.getpid()
+        )
+        if not wins:
+            logger.info("未发现运行中的目标游戏窗口。")
+            return 0
+
+        hidden_now: list[dict[str, Any]] = []
+        pids_to_mute: set[int] = set()
+
+        for w in wins:
+            if hide_window(w.hwnd):
+                record = {
+                    "hwnd": w.hwnd,
+                    "pid": w.pid,
+                    "proc_name": w.process_name,
+                    "title": w.title,
+                    "muted": False,
+                }
+                hidden_now.append(record)
+                pids_to_mute.add(w.pid)
+
+        if not hidden_now:
+            return 0
+
+        muted_pids: set[int] = set()
+        if mute_on_hide and pids_to_mute:
+            muted_pids = set(self.audio.mute_pids(pids_to_mute))
+
+        with self._lock:
+            for rec in hidden_now:
+                rec["muted"] = rec["pid"] in muted_pids
+                self.hidden_windows[rec["hwnd"]] = rec
+            save_recovery_state(list(self.hidden_windows.values()))
+            self.game_foreground_active = False
+            self.active_game_name = ""
+
+        if switch_disguise:
+            if disguise_mode == "process" and disguise_proc:
+                if not focus_disguise_process(disguise_proc):
+                    show_desktop()
+            else:
+                show_desktop()
+
+        self._update_tray_icon()
+        self._notify_ui_refresh()
+        logger.info("已隐藏 %d 个游戏窗口（静音 PID: %s）。", len(hidden_now), muted_pids)
+        return len(hidden_now)
+
+    def restore_all_hidden(self) -> int:
+        """恢复所有由老板键隐藏的游戏窗口并还原静音状态。"""
+        with self._lock:
+            records = list(self.hidden_windows.values())
+            self.hidden_windows.clear()
+
+        if not records:
+            clear_recovery_state()
+            self._update_tray_icon()
+            self._notify_ui_refresh()
+            return 0
+
+        restored_count = 0
+        pids_to_restore: set[int] = set()
+
+        for rec in records:
+            hwnd = int(rec.get("hwnd", 0))
+            pid = int(rec.get("pid", 0))
+            if rec.get("muted") and pid:
+                pids_to_restore.add(pid)
+            if hwnd and is_window_valid(hwnd):
+                if show_and_focus_window(hwnd):
+                    restored_count += 1
+
+        if pids_to_restore:
+            self.audio.restore_pids(pids_to_restore)
+        else:
+            self.audio.restore_pids()
+
+        clear_recovery_state()
+        self._update_tray_icon()
+        self._notify_ui_refresh()
+        logger.info("已恢复 %d 个游戏窗口。", restored_count)
+        return restored_count
+
+    def _recover_orphaned_windows(self) -> None:
+        """如果上次程序被强杀导致窗口仍处于隐藏状态，启动时自动尝试恢复。"""
+        orphans = load_recovery_state()
+        if not orphans:
+            return
+        pids: set[int] = set()
+        for rec in orphans:
+            hwnd = int(rec.get("hwnd", 0))
+            pid = int(rec.get("pid", 0))
+            if hwnd and is_window_valid(hwnd):
+                show_and_focus_window(hwnd)
+            if rec.get("muted") and pid:
+                pids.add(pid)
+        if pids:
+            self.audio.restore_pids(pids)
+        clear_recovery_state()
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._check_foreground_once()
+            except Exception as exc:
+                logger.debug("前台检测异常: %s", exc)
+
+            with self._lock:
+                interval_s = float(self.config.get("poll_interval_ms", 600)) / 1000.0
+            self._stop_event.wait(timeout=max(0.25, interval_s))
+
+    def _check_foreground_once(self) -> None:
+        if not IS_WINDOWS:
+            return
+
+        with self._lock:
+            auto_enabled = bool(self.config.get("auto_focus_mode", True))
+            auto_ime = bool(self.config.get("auto_switch_english_ime", True))
+            targets = {
+                p.strip().lower()
+                for p in self.config.get("target_processes", [])
+                if p.strip()
+            }
+            prev_active = self.game_foreground_active
+            prev_hwnd = self._active_game_hwnd
+            beep_enabled = bool(self.config.get("focus_beep", False))
+
+        if not auto_enabled:
+            if prev_active:
+                self._exit_game_focus(prev_hwnd, beep_enabled)
+            return
+
+        info = get_foreground_window_info()
+        is_target = bool(info and info.process_name.lower() in targets)
+
+        if is_target and info is not None:
+            if not prev_active or prev_hwnd != info.hwnd:
+                with self._lock:
+                    self.game_foreground_active = True
+                    self.active_game_name = info.process_name
+                    self._active_game_hwnd = info.hwnd
+
+                if auto_ime and self._en_us_hkl:
+                    old_hkl = get_window_hkl(info.hwnd)
+                    if old_hkl and old_hkl != self._en_us_hkl:
+                        with self._lock:
+                            self._saved_ime_hkl.setdefault(info.hwnd, old_hkl)
+                        switch_window_hkl(info.hwnd, self._en_us_hkl)
+
+                if not prev_active and beep_enabled:
+                    play_beep(920, 65)
+
+                self._update_tray_icon()
+                self._notify_ui_refresh()
+        else:
+            if prev_active:
+                self._exit_game_focus(prev_hwnd, beep_enabled)
+
+    def _exit_game_focus(self, prev_hwnd: int, beep_enabled: bool) -> None:
+        with self._lock:
+            self.game_foreground_active = False
+            self.active_game_name = ""
+            self._active_game_hwnd = 0
+            old_hkl = self._saved_ime_hkl.pop(prev_hwnd, 0)
+            auto_ime = bool(self.config.get("auto_switch_english_ime", True))
+
+        if auto_ime and old_hkl and prev_hwnd and is_window_valid(prev_hwnd):
+            switch_window_hkl(prev_hwnd, old_hkl)
+
+        if beep_enabled:
+            play_beep(600, 65)
+
+        self._update_tray_icon()
+        self._notify_ui_refresh()
+
+    def _restore_all_imes(self) -> None:
+        with self._lock:
+            saved = dict(self._saved_ime_hkl)
+            self._saved_ime_hkl.clear()
+        for hwnd, old_hkl in saved.items():
+            if is_window_valid(hwnd):
+                switch_window_hkl(hwnd, old_hkl)
+
+    def _tray_state_key(self) -> str:
+        if self.hidden_count() > 0:
+            return "hidden"
+        if self.is_focus_active():
+            return "focus"
+        return "idle"
+
+    def _update_tray_icon(self, force: bool = False) -> None:
+        if self._tray is None:
+            return
+        state = self._tray_state_key()
+        if not force and state == self._last_tray_state:
+            return
+        self._last_tray_state = state
+        labels = {
+            "idle": "GameFocusBoss - 待机中",
+            "focus": "GameFocusBoss - 防打扰已激活",
+            "hidden": "GameFocusBoss - 游戏已隐藏",
+        }
+        try:
+            self._tray.icon = _make_tray_icon(state)
+            self._tray.title = labels.get(state, "GameFocusBoss")
+        except Exception:
+            pass
+
+    def _notify_ui_refresh(self) -> None:
+        if self._root is not None and self._settings_win is not None:
+            try:
+                self._root.after(0, self._settings_win.refresh_status)
+            except Exception:
+                pass
+
+    def set_tray(self, tray: pystray.Icon) -> None:
+        self._tray = tray
+
+    def shutdown(self) -> None:
+        """安全退出：恢复全部隐藏窗口、还原静音、还原输入法、卸载钩子与热键。"""
+        with self._lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
+
+        self._stop_event.set()
+        try:
+            self._hotkey_listener.stop()
+        except Exception:
+            pass
+        try:
+            self._win_blocker.stop()
+        except Exception:
+            pass
+        try:
+            self._restore_all_imes()
+        except Exception:
+            pass
+        try:
+            self.restore_all_hidden()
+        except Exception:
+            pass
+        try:
+            self.audio.restore_pids()
+        except Exception:
+            pass
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+        if self._poll_thread and self._poll_thread.is_alive():
+            self._poll_thread.join(timeout=1.5)
+
+
+def _acquire_single_instance_mutex() -> object | None:
+    """Windows 单实例互斥体，防止重复多开导致快捷键冲突。"""
+    if not IS_WINDOWS:
+        return True
+    try:
+        mutex = ctypes.windll.kernel32.CreateMutexW(
+            None, False, "Local\\GameFocusBoss_SingleInstance_Mutex"
+        )
+        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            return None
+        return mutex
+    except Exception:
+        return True
+
+
+def main() -> None:
+    mutex = _acquire_single_instance_mutex()
+    if mutex is None:
+        root_tmp = tk.Tk()
+        root_tmp.withdraw()
+        messagebox.showinfo(
+            "GameFocusBoss 已在运行",
+            "程序已在系统托盘中运行，请双击右下角托盘图标打开设置界面。",
+        )
+        root_tmp.destroy()
+        return
+
+    controller = AppController()
+    root = tk.Tk()
+
+    def hide_to_tray() -> None:
+        root.withdraw()
+
+    def show_window() -> None:
+        root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
+
+    def exit_app() -> None:
+        controller.shutdown()
+        try:
+            root.after(0, root.quit)
+        except Exception:
+            pass
+
+    settings_win = SettingsWindow(
+        root=root,
+        controller=controller,
+        on_hide_to_tray=hide_to_tray,
+        on_exit_app=exit_app,
+    )
+    controller.attach_ui(root, settings_win)
+
+    atexit.register(controller.shutdown)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, lambda _s, _f: exit_app())
+        except Exception:
+            pass
+
+    old_excepthook = sys.excepthook
+
+    def _safe_excepthook(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        logger.error("未捕获异常，正在执行安全恢复...", exc_info=(exc_type, exc_value, exc_tb))
+        controller.shutdown()
+        old_excepthook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _safe_excepthook
+
+    # 启动核心服务
+    ok, err = controller.start()
+    if not ok and err:
+        messagebox.showwarning("快捷键提示", err)
+
+    # 创建系统托盘
+    def _on_toggle_manual(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        controller.set_manual_focus(not controller.manual_focus_override)
+
+    def _on_boss_key(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        controller.toggle_boss_key()
+
+    def _on_restore(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        controller.restore_all_hidden()
+
+    menu = pystray.Menu(
+        pystray.MenuItem("打开设置界面", lambda _i, _m: show_window(), default=True),
+        pystray.MenuItem(
+            "手动防打扰锁",
+            _on_toggle_manual,
+            checked=lambda _item: controller.manual_focus_override,
+        ),
+        pystray.MenuItem("老板键：隐藏/恢复游戏", _on_boss_key),
+        pystray.MenuItem("一键恢复所有隐藏窗口", _on_restore),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("安全退出", lambda _i, _m: exit_app()),
+    )
+
+    tray = pystray.Icon(
+        "GameFocusBoss",
+        _make_tray_icon("idle"),
+        "GameFocusBoss - 待机中",
+        menu,
+    )
+    controller.set_tray(tray)
+    controller._update_tray_icon(force=True)
+
+    tray_thread = threading.Thread(
+        target=tray.run, name="SystemTrayThread", daemon=True
+    )
+    tray_thread.start()
+
+    if controller.config.get("start_minimized", False):
+        root.withdraw()
+
+    try:
+        root.mainloop()
+    finally:
+        controller.shutdown()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
