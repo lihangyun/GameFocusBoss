@@ -1,0 +1,580 @@
+"""基于 Python 标准库 ctypes 的 Windows 原生 API 封装。
+
+仅调用标准窗口管理、输入法切换、全局热键与低级键盘钩子接口，
+绝不读取或修改任何游戏进程内存。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wintypes
+import logging
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+import psutil
+
+logger = logging.getLogger(__name__)
+
+IS_WINDOWS = sys.platform == "win32"
+
+# Win32 常量
+SW_HIDE = 0
+SW_SHOWNORMAL = 1
+SW_SHOW = 5
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+
+WM_QUIT = 0x0012
+WM_INPUTLANGCHANGEREQUEST = 0x0050
+WM_HOTKEY = 0x0312
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+
+WH_KEYBOARD_LL = 13
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+
+KLF_ACTIVATE = 0x00000001
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+
+EN_US_HKL_STR = "00000409"
+
+# 常用功能键与按键映射
+_SPECIAL_VK_MAP: dict[str, int] = {
+    "ESC": 0x1B,
+    "ESCAPE": 0x1B,
+    "SPACE": 0x20,
+    "TAB": 0x09,
+    "ENTER": 0x0D,
+    "BACKSPACE": 0x08,
+    "INSERT": 0x2D,
+    "DELETE": 0x2E,
+    "HOME": 0x24,
+    "END": 0x23,
+    "PGUP": 0x21,
+    "PAGEUP": 0x21,
+    "PGDN": 0x22,
+    "PAGEDOWN": 0x22,
+    "UP": 0x26,
+    "DOWN": 0x28,
+    "LEFT": 0x25,
+    "RIGHT": 0x27,
+    "`": 0xC0,
+    "~": 0xC0,
+    "-": 0xBD,
+    "=": 0xBB,
+}
+for _i in range(1, 13):
+    _SPECIAL_VK_MAP[f"F{_i}"] = 0x6F + _i
+
+
+@dataclass
+class WindowInfo:
+    hwnd: int
+    pid: int
+    process_name: str
+    title: str
+
+
+def parse_hotkey(hotkey_str: str) -> tuple[int, int]:
+    """将 'Ctrl+Alt+H' 或 'F10' 解析为 (modifiers, vk_code)。"""
+    text = (hotkey_str or "").strip()
+    if not text:
+        raise ValueError("快捷键不能为空")
+
+    parts = [p.strip().upper() for p in text.replace(" ", "").split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"无效快捷键: {hotkey_str}")
+
+    modifiers = 0
+    key_part: str | None = None
+
+    for part in parts:
+        if part in ("CTRL", "CONTROL"):
+            modifiers |= MOD_CONTROL
+        elif part == "ALT":
+            modifiers |= MOD_ALT
+        elif part == "SHIFT":
+            modifiers |= MOD_SHIFT
+        elif part in ("WIN", "SUPER", "META"):
+            modifiers |= MOD_WIN
+        else:
+            if key_part is not None:
+                raise ValueError(f"只能包含一个主键: {hotkey_str}")
+            key_part = part
+
+    if key_part is None:
+        raise ValueError(f"缺少主键（如 H 或 F10）: {hotkey_str}")
+
+    if key_part in _SPECIAL_VK_MAP:
+        vk = _SPECIAL_VK_MAP[key_part]
+    elif len(key_part) == 1 and key_part.isalnum():
+        vk = ord(key_part.upper())
+    else:
+        raise ValueError(f"不支持的按键名称: {key_part}")
+
+    return modifiers | MOD_NOREPEAT, vk
+
+
+def format_hotkey_display(hotkey_str: str) -> str:
+    """标准化快捷键展示格式，例如 'ctrl+alt+h' -> 'Ctrl+Alt+H'。"""
+    parts = [p.strip() for p in (hotkey_str or "").split("+") if p.strip()]
+    normalized = []
+    for p in parts:
+        up = p.upper()
+        if up in ("CTRL", "CONTROL"):
+            normalized.append("Ctrl")
+        elif up == "ALT":
+            normalized.append("Alt")
+        elif up == "SHIFT":
+            normalized.append("Shift")
+        elif up in ("WIN", "SUPER", "META"):
+            normalized.append("Win")
+        else:
+            normalized.append(up)
+    return "+".join(normalized)
+
+
+if IS_WINDOWS:
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("vkCode", wintypes.DWORD),
+            ("scanCode", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    LowLevelKeyboardProc = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+    )
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    user32.CallNextHookEx.argtypes = [
+        wintypes.HHOOK,
+        ctypes.c_int,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.SetWindowsHookExW.argtypes = [
+        ctypes.c_int,
+        LowLevelKeyboardProc,
+        wintypes.HINSTANCE,
+        wintypes.DWORD,
+    ]
+    user32.SetWindowsHookExW.restype = wintypes.HHOOK
+    user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+    user32.GetKeyboardLayout.restype = wintypes.HKL
+    user32.LoadKeyboardLayoutW.argtypes = [wintypes.LPCWSTR, wintypes.UINT]
+    user32.LoadKeyboardLayoutW.restype = wintypes.HKL
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.PostMessageW.restype = wintypes.BOOL
+else:
+    user32 = None
+    kernel32 = None
+
+
+def get_process_name(pid: int) -> str:
+    """安全获取 PID 对应的进程可执行文件名。"""
+    try:
+        return psutil.Process(pid).name()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return ""
+
+
+def get_window_title(hwnd: int) -> str:
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value.strip()
+
+
+def get_window_pid(hwnd: int) -> int:
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def is_window_valid(hwnd: int) -> bool:
+    if not IS_WINDOWS or not hwnd:
+        return False
+    return bool(user32.IsWindow(hwnd))
+
+
+def get_foreground_window_info() -> WindowInfo | None:
+    """获取当前前台窗口信息。"""
+    if not IS_WINDOWS:
+        return None
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    if not hwnd:
+        return None
+    pid = get_window_pid(hwnd)
+    if not pid:
+        return None
+    return WindowInfo(
+        hwnd=hwnd,
+        pid=pid,
+        process_name=get_process_name(pid),
+        title=get_window_title(hwnd),
+    )
+
+
+def list_visible_windows(exclude_pid: int | None = None) -> list[WindowInfo]:
+    """枚举当前可见的应用窗口，用于 GUI 勾选游戏进程或查找伪装窗口。"""
+    if not IS_WINDOWS:
+        return []
+
+    results: list[WindowInfo] = []
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if ex_style & WS_EX_TOOLWINDOW:
+                return True
+            title = get_window_title(hwnd)
+            if not title:
+                return True
+            pid = get_window_pid(hwnd)
+            if not pid or (exclude_pid and pid == exclude_pid):
+                return True
+            proc_name = get_process_name(pid)
+            if not proc_name:
+                return True
+            results.append(
+                WindowInfo(
+                    hwnd=int(hwnd),
+                    pid=pid,
+                    process_name=proc_name,
+                    title=title,
+                )
+            )
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(_callback), 0)
+    return results
+
+
+def find_windows_by_processes(
+    process_names: set[str],
+    visible_only: bool = True,
+    exclude_pid: int | None = None,
+) -> list[WindowInfo]:
+    """按进程名集合（不区分大小写）查找匹配的顶层窗口。"""
+    if not IS_WINDOWS or not process_names:
+        return []
+
+    normalized = {name.strip().lower() for name in process_names if name.strip()}
+    results: list[WindowInfo] = []
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        try:
+            if visible_only and not user32.IsWindowVisible(hwnd):
+                return True
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if ex_style & WS_EX_TOOLWINDOW:
+                return True
+            title = get_window_title(hwnd)
+            if not title:
+                return True
+            pid = get_window_pid(hwnd)
+            if not pid or (exclude_pid and pid == exclude_pid):
+                return True
+            proc_name = get_process_name(pid)
+            if proc_name.lower() in normalized:
+                results.append(
+                    WindowInfo(
+                        hwnd=int(hwnd),
+                        pid=pid,
+                        process_name=proc_name,
+                        title=title,
+                    )
+                )
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(_callback), 0)
+    return results
+
+
+def hide_window(hwnd: int) -> bool:
+    """使用 SW_HIDE 安全隐藏窗口并从任务栏移除（不终止进程）。"""
+    if not IS_WINDOWS or not is_window_valid(hwnd):
+        return False
+    user32.ShowWindow(hwnd, SW_HIDE)
+    return True
+
+
+def show_and_focus_window(hwnd: int) -> bool:
+    """恢复显示窗口并尝试将其切回前台焦点。"""
+    if not IS_WINDOWS or not is_window_valid(hwnd):
+        return False
+    user32.ShowWindow(hwnd, SW_SHOW)
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    try:
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+        else:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def show_desktop() -> None:
+    """模拟最小化窗口显示桌面（使用 Shell.Application COM，安全无副作用）。"""
+    if not IS_WINDOWS:
+        return
+    try:
+        import comtypes.client
+
+        shell = comtypes.client.CreateObject("Shell.Application")
+        shell.MinimizeAll()
+    except Exception:
+        # 兜底：通过 Shell_TrayWnd 发送 WM_COMMAND (419 = Minimize All)
+        tray = user32.FindWindowW("Shell_TrayWnd", None)
+        if tray:
+            user32.PostMessageW(tray, 0x0111, 419, 0)
+
+
+def focus_disguise_process(process_name: str) -> bool:
+    """将指定伪装/工作进程窗口切换到前台。"""
+    if not IS_WINDOWS or not process_name:
+        return False
+    wins = find_windows_by_processes({process_name}, visible_only=True)
+    if not wins:
+        return False
+    return show_and_focus_window(wins[0].hwnd)
+
+
+def get_window_hkl(hwnd: int) -> int:
+    """获取指定窗口当前的键盘布局句柄 HKL。"""
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    tid = user32.GetWindowThreadProcessId(hwnd, None)
+    if not tid:
+        return 0
+    return int(user32.GetKeyboardLayout(tid) or 0)
+
+
+def get_english_us_hkl() -> int:
+    """获取英语（美国）键盘布局句柄。"""
+    if not IS_WINDOWS:
+        return 0
+    return int(user32.LoadKeyboardLayoutW(EN_US_HKL_STR, KLF_ACTIVATE) or 0)
+
+
+def switch_window_hkl(hwnd: int, hkl: int) -> bool:
+    """请求目标窗口切换到指定键盘布局（HKL）。"""
+    if not IS_WINDOWS or not hwnd or not hkl or not is_window_valid(hwnd):
+        return False
+    return bool(user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl))
+
+
+def play_beep(freq: int = 880, duration_ms: int = 70) -> None:
+    """可选的轻量提示音。"""
+    if not IS_WINDOWS:
+        return
+    try:
+        import winsound
+
+        winsound.Beep(freq, duration_ms)
+    except Exception:
+        pass
+
+
+class WinKeyBlocker:
+    """低级键盘钩子线程：仅在回调返回 True 时拦截左/右 Win 键。"""
+
+    def __init__(self, should_block: Callable[[], bool]) -> None:
+        self._should_block = should_block
+        self._thread: threading.Thread | None = None
+        self._thread_id: int = 0
+        self._ready = threading.Event()
+        self._hook_handle = None
+        self._hook_proc_ref = None
+
+    def start(self) -> None:
+        if not IS_WINDOWS:
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self._ready.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="WinKeyBlockerThread", daemon=True
+        )
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+
+    def stop(self) -> None:
+        if not IS_WINDOWS or not self._thread_id:
+            return
+        try:
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self._thread_id = 0
+
+    def _run(self) -> None:
+        self._thread_id = int(kernel32.GetCurrentThreadId())
+
+        def _low_level_proc(n_code: int, w_param: int, l_param: int) -> int:
+            if n_code >= 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                try:
+                    info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    if info.vkCode in (VK_LWIN, VK_RWIN) and self._should_block():
+                        return 1  # 吞掉 Win 键
+                except Exception:
+                    pass
+            return user32.CallNextHookEx(self._hook_handle, n_code, w_param, l_param)
+
+        self._hook_proc_ref = LowLevelKeyboardProc(_low_level_proc)
+        module_handle = kernel32.GetModuleHandleW(None)
+        self._hook_handle = user32.SetWindowsHookExW(
+            WH_KEYBOARD_LL, self._hook_proc_ref, module_handle, 0
+        )
+        if not self._hook_handle:
+            # 某些环境下 hMod 传 None 更稳定
+            self._hook_handle = user32.SetWindowsHookExW(
+                WH_KEYBOARD_LL, self._hook_proc_ref, None, 0
+            )
+        self._ready.set()
+
+        msg = wintypes.MSG()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if self._hook_handle:
+                user32.UnhookWindowsHookEx(self._hook_handle)
+                self._hook_handle = None
+            self._hook_proc_ref = None
+
+
+class GlobalHotkeyListener:
+    """使用 Win32 RegisterHotKey 实现低占用、免误报的全局快捷键监听。"""
+
+    HOTKEY_ID = 0x4742  # "GB"
+
+    def __init__(self, on_trigger: Callable[[], None]) -> None:
+        self._on_trigger = on_trigger
+        self._thread: threading.Thread | None = None
+        self._thread_id: int = 0
+        self._ready = threading.Event()
+        self._register_ok: bool = False
+        self._last_error: str = ""
+        self._current_hotkey: str = ""
+
+    def start(self, hotkey_str: str) -> tuple[bool, str]:
+        """启动或重新注册全局快捷键，返回 (是否成功, 错误信息)。"""
+        self.stop()
+        if not IS_WINDOWS:
+            self._current_hotkey = hotkey_str
+            return True, ""
+
+        try:
+            modifiers, vk = parse_hotkey(hotkey_str)
+        except ValueError as exc:
+            return False, str(exc)
+
+        self._ready.clear()
+        self._register_ok = False
+        self._last_error = ""
+        self._current_hotkey = format_hotkey_display(hotkey_str)
+
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(modifiers, vk),
+            name="GlobalHotkeyThread",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        return self._register_ok, self._last_error
+
+    def stop(self) -> None:
+        if not IS_WINDOWS or not self._thread_id:
+            return
+        try:
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self._thread_id = 0
+
+    def _run(self, modifiers: int, vk: int) -> None:
+        self._thread_id = int(kernel32.GetCurrentThreadId())
+        # 确保线程消息队列已创建
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+
+        if user32.RegisterHotKey(None, self.HOTKEY_ID, modifiers, vk):
+            self._register_ok = True
+        else:
+            err = kernel32.GetLastError()
+            self._register_ok = False
+            self._last_error = f"快捷键 {self._current_hotkey} 注册失败（可能已被其他程序占用，错误码 {err}）"
+            self._ready.set()
+            return
+
+        self._ready.set()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY and msg.wParam == self.HOTKEY_ID:
+                    try:
+                        self._on_trigger()
+                    except Exception as exc:
+                        logger.warning("全局热键回调异常: %s", exc)
+                time.sleep(0.0)
+        finally:
+            try:
+                user32.UnregisterHotKey(None, self.HOTKEY_ID)
+            except Exception:
+                pass
