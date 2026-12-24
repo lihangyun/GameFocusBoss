@@ -142,6 +142,8 @@ class SettingsWindow:
         self.var_manual_focus = tk.BooleanVar()
         self.var_auto_ime = tk.BooleanVar()
         self.var_auto_chat_ime = tk.BooleanVar()
+        self.var_disable_sticky = tk.BooleanVar()
+        self.var_auto_high_perf = tk.BooleanVar()
         self.var_block_win = tk.BooleanVar()
         self.var_beep = tk.BooleanVar()
         self.var_autostart = tk.BooleanVar()
@@ -309,6 +311,18 @@ class SettingsWindow:
             variable=self.var_auto_ime,
             command=self._auto_save,
         ).pack(anchor="w", pady=4)
+        ttk.Checkbutton(
+            tab_focus,
+            text="进游戏屏蔽 5 次 Shift 粘滞键弹窗（切出/退出自动还原）",
+            variable=self.var_disable_sticky,
+            command=self._auto_save,
+        ).pack(anchor="w", pady=4)
+        ttk.Checkbutton(
+            tab_focus,
+            text="进游戏自动切换高性能电源计划（切出/退出自动还原）",
+            variable=self.var_auto_high_perf,
+            command=self._auto_save,
+        ).pack(anchor="w", pady=4)
         chat_ime_row = ttk.Frame(tab_focus)
         chat_ime_row.pack(fill="x", pady=(2, 0))
         ttk.Checkbutton(
@@ -440,6 +454,13 @@ class SettingsWindow:
 
         mode_frame = ttk.Frame(tab_boss)
         mode_frame.pack(fill="x", padx=22, pady=2)
+        ttk.Radiobutton(
+            mode_frame,
+            text="上一个工作窗口（推荐）",
+            variable=self.var_disguise_mode,
+            value="last_work",
+            command=self._auto_save,
+        ).pack(side="left", padx=(0, 12))
 
         ttk.Radiobutton(
             mode_frame,
@@ -644,6 +665,8 @@ class SettingsWindow:
             self.var_manual_focus.set(bool(self.controller.manual_focus_override))
             self.var_auto_ime.set(bool(cfg.get("auto_switch_english_ime", True)))
             self.var_auto_chat_ime.set(bool(cfg.get("auto_chat_ime_switch", True)))
+            self.var_disable_sticky.set(bool(cfg.get("disable_sticky_keys", True)))
+            self.var_auto_high_perf.set(bool(cfg.get("auto_high_perf_power", True)))
             self.var_block_win.set(bool(cfg.get("block_win_key", True)))
             self.var_beep.set(bool(cfg.get("focus_beep", False)))
             self.var_start_minimized.set(bool(cfg.get("start_minimized", False)))
@@ -846,6 +869,8 @@ class SettingsWindow:
                 "auto_focus_mode": bool(self.var_auto_focus.get()),
                 "auto_switch_english_ime": bool(self.var_auto_ime.get()),
                 "auto_chat_ime_switch": bool(self.var_auto_chat_ime.get()),
+                "disable_sticky_keys": bool(self.var_disable_sticky.get()),
+                "auto_high_perf_power": bool(self.var_auto_high_perf.get()),
                 "block_win_key": bool(self.var_block_win.get()),
                 "focus_beep": bool(self.var_beep.get()),
                 "start_minimized": bool(self.var_start_minimized.get()),
