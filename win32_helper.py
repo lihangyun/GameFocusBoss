@@ -11,6 +11,8 @@ import ctypes
 import ctypes.wintypes as wintypes
 import logging
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +26,27 @@ logger = logging.getLogger(__name__)
 IS_WINDOWS = sys.platform == "win32"
 
 # Win32 常量
+SPI_GETSTICKYKEYS = 0x003A
+SPI_SETSTICKYKEYS = 0x003B
+SKF_STICKYKEYSON = 0x00000001
+SKF_HOTKEYACTIVE = 0x00000004
+SKF_CONFIRMHOTKEY = 0x00000008
+
+HIGH_PERF_POWER_GUID = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+_GUID_RE = re.compile(
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+
+
+def parse_power_scheme_guid(text: str) -> str:
+    """从 powercfg 输出文本中解析电源计划 GUID。"""
+    if not text:
+        return ""
+    match = _GUID_RE.search(text)
+    return match.group(1).lower() if match else ""
+
+
+# Win32 窗口常量
 SW_HIDE = 0
 SW_SHOWNORMAL = 1
 SW_SHOW = 5
@@ -266,6 +289,20 @@ if IS_WINDOWS:
     kernel32 = ctypes.windll.kernel32
     shell32 = ctypes.windll.shell32
     ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class STICKYKEYS(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    user32.SystemParametersInfoW.argtypes = [
+        wintypes.UINT,
+        wintypes.UINT,
+        wintypes.LPVOID,
+        wintypes.UINT,
+    ]
+    user32.SystemParametersInfoW.restype = wintypes.BOOL
 
     class KBDLLHOOKSTRUCT(ctypes.Structure):
         _fields_ = [
@@ -969,6 +1006,93 @@ class GlobalHotkeyListener:
                 user32.UnregisterHotKey(None, self.HOTKEY_ID)
             except Exception:
                 pass
+
+
+def get_sticky_keys_flags() -> int | None:
+    """获取当前系统粘滞键标志位（失败返回 None）。"""
+    if not IS_WINDOWS:
+        return None
+    try:
+        sk = STICKYKEYS()
+        sk.cbSize = ctypes.sizeof(STICKYKEYS)
+        sk.dwFlags = 0
+        ok = user32.SystemParametersInfoW(
+            SPI_GETSTICKYKEYS, sk.cbSize, ctypes.byref(sk), 0
+        )
+        if not ok:
+            return None
+        return int(sk.dwFlags)
+    except Exception:
+        return None
+
+
+def set_sticky_keys_flags(flags: int) -> bool:
+    """设置系统粘滞键标志位（失败静默返回 False）。"""
+    if not IS_WINDOWS:
+        return False
+    try:
+        sk = STICKYKEYS()
+        sk.cbSize = ctypes.sizeof(STICKYKEYS)
+        sk.dwFlags = int(flags)
+        return bool(
+            user32.SystemParametersInfoW(
+                SPI_SETSTICKYKEYS, sk.cbSize, ctypes.byref(sk), 0
+            )
+        )
+    except Exception:
+        return False
+
+
+def disable_sticky_keys_hotkey() -> int | None:
+    """若用户未主动开启粘滞键，则清除 5 次 Shift 触发标志并返回原 flags。"""
+    flags = get_sticky_keys_flags()
+    if flags is None:
+        return None
+    if flags & SKF_STICKYKEYSON:
+        return None
+    new_flags = flags & ~(SKF_HOTKEYACTIVE | SKF_CONFIRMHOTKEY)
+    if new_flags == flags:
+        return None
+    if set_sticky_keys_flags(new_flags):
+        return flags
+    return None
+
+
+def _run_powercfg(args: list[str]) -> tuple[bool, str]:
+    """静默执行 powercfg 命令（使用 CREATE_NO_WINDOW）。"""
+    if not IS_WINDOWS:
+        return False, ""
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["powercfg", *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=creationflags,
+            check=False,
+        )
+        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return proc.returncode == 0, output
+    except Exception:
+        return False, ""
+
+
+def get_active_power_scheme() -> str:
+    """获取当前活动的 Windows 电源计划 GUID（失败返回空字符串）。"""
+    ok, output = _run_powercfg(["/getactivescheme"])
+    if not ok:
+        return ""
+    return parse_power_scheme_guid(output)
+
+
+def set_active_power_scheme(guid: str) -> bool:
+    """切换当前活动的 Windows 电源计划（失败静默返回 False，不报错）。"""
+    target = parse_power_scheme_guid(guid or "")
+    if not target:
+        return False
+    ok, _ = _run_powercfg(["/setactive", target])
+    return ok
 
 def find_chinese_hkl() -> int:
     """通过 GetKeyboardLayoutList 查找系统已安装的中文键盘布局句柄。"""
