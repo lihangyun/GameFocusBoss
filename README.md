@@ -1,61 +1,57 @@
 # GameFocusBoss
 
-轻量、干净的 Windows 游戏防打扰与一键隐藏游戏界面（老板键）小工具。
+轻量、干净、零侵入的 Windows 游戏防打扰与一键隐藏游戏界面（老板键）小工具。
 
-## 功能概览
+## v1.3.0 零侵入默认配置（反作弊友好 / 零卡顿）
 
-- **自动/手动防打扰（Game Focus Mode）**：检测到配置的游戏进程（如 `DragonNest.exe`）位于前台时自动生效，支持手动锁定开关。
-  - **智能聊天输入法状态机（v1.2 升级）**：
-    - 仅在刚切入游戏窗口瞬间切换一次纯英文（ENG / 美式键盘），不在后台高频强抢输入法，切出游戏或退出时自动还原进入前输入法。
-    - 支持聊天打字自动切换：**Enter** 切中文（聊天态-中文），再次 **Enter** 或 **Esc** 切回英文（战斗态-英文）。
-    - 忽略 `Alt+Enter`（全屏切换），采用非侵入式监听，不吞按键、不干扰 `Shift` 选词。
-    - 主界面顶部状态栏与托盘图标/标题实时显示当前输入法模式，并提供托盘菜单与 GUI 一键「复位为战斗态(英文)」按钮（若在菜单误按一次 Enter，再按一次 Enter/Esc 或点击复位按钮即可同步）。
-  - 可选低级键盘钩子屏蔽左/右 Win 键，防止误触弹出开始菜单。
-  - 系统托盘绿/红/蓝/琥珀色状态图标区分（绿色待机、红色战斗态-英文、蓝色聊天态-中文、琥珀色隐藏中）。
-- **一键隐藏游戏界面（老板键）**：
-  - 支持在「老板键与隐藏」标签页中**点击“点击录入快捷键”直接按下目标组合键**立即保存并热更新生效，同时保留常用预设下拉选择与手动输入兜底。
-  - 可选开启 **“鼠标左右键同时按触发老板键”**（默认关闭），内置可调防误触冷却时间（默认 `800ms`），触发后必须双键全部松开才能再次触发，避免闪屏；FPS / MOBA 等常需同时按左右键操作的游戏建议关闭此选项。
-  - 使用 Win32 `ShowWindow(SW_HIDE)` 隐藏窗口并从任务栏消失，不终止游戏进程、不掉线。
-  - 联动静音目标游戏进程音量（基于 Windows Core Audio / `pycaw`）。
-  - 可选自动切到桌面或指定工作窗口（如 `chrome.exe`、`Code.exe`）。
-  - 程序退出、崩溃或异常重启时自动恢复所有隐藏窗口与音量。
-- **极简设置与持久化（v1.1 升级）**：
-  - **持久化配置目录**：Windows 下默认保存在 `%APPDATA%\GameFocusBoss\config.json`（非 Windows 为 `~/.config/gamefocusboss/config.json`），支持从旧版目录自动迁移配置，并可在顶部状态栏点击 **“打开配置目录”** 一键直达。
-  - **设置修改自动保存**：添加/删除/勾选进程、复选框、单选框、冷却时间、伪装进程及快捷键更改均立即自动保存，底部状态栏实时提示 `✓ 已自动保存 (HH:MM:SS)`。
-  - **HKCU 开机自启动开关**：在「防打扰与启动」页提供当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 注册表开机自启动开关，无需安装器与管理员权限，推荐搭配“启动时自动最小化到系统托盘”使用。
-  - **快捷添加目标窗口**：「游戏进程列表」页顶部提供 **“从当前运行窗口添加”** 与 **“添加上一个前台窗口”** 按钮，匹配忽略大小写、兼容带或不带 `.exe`。
-  - **64 位句柄安全声明与实时诊断日志**：显式声明 `CreateMutexW` / `GetLastError` 参数与返回类型，启动日志实时输出权限状态、开机自启动状态、持久化配置路径及旧版迁移提示。
-- **v1.2+ 默认开启优化**：
-  - **智能聊天输入法自动切换**（`auto_chat_ime_switch: True`）：切入游戏自动切英文，Enter 切中文聊天、再次 Enter/Esc 切回英文，切出/退出自动还原。
-  - **粘滞键防护**（`disable_sticky_keys: True`）：若用户未主动开启粘滞键，进入游戏时临时清除 5 次 Shift 触发标志，切出或退出时自动还原。
-  - **自动切换高性能电源计划**（`auto_high_perf_power: True`）：切入游戏时尝试切换至高性能计划（`8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c`），切出或退出时自动还原原计划；若系统不存在该计划则安全跳过。
-  - **老板键默认切回上一个工作窗口**（`switch_to_disguise: True`、`disguise_mode: "last_work"`）：隐藏游戏后优先切回上一个工作窗口，窗口失效时自动回退显示桌面。
-  - **启动默认最小化到托盘**（`start_minimized: True`）与**温和默认开启一次开机自启动**（`autostart_default_applied: False` 标记：首次启动在 Windows 下自动开启一次 HKCU 自启动，后续若手动关闭不再强制重开）。
-  - **旧版配置自动补全**：读取已有 `config.json` 时自动补全缺失的新默认字段并写回，设置迁移提示。
-- **v1.2.1 紧急修复**：
-  - 移除跨线程 `AttachThreadInput`，杜绝 DX9/DX11 老游戏切出/激活时输入队列死锁；
-  - `ShowWindowAsync` 异步优先隐藏/恢复窗口；
-  - `WH_KEYBOARD_LL` 低级键盘钩子改为无锁布尔快照读取，并将磁盘配置写入移出互斥锁；
-  - 粘滞键（`fWinIni=0` 无全局广播）与 `powercfg` 电源切换/还原全部移至后台异步工作线程（`CREATE_NO_WINDOW`，`timeout=3`）；
-  - `get_process_name(pid)` 新增 10 秒 TTL 缓存，降低前台轮询对游戏进程的干扰。
-  
-## 两种获取 `GameFocusBoss.exe` 的方式（免写代码）
+从 **v1.3.0** 起，本工具默认以**极简零侵入模式**运行：仅保留系统原生 `RegisterHotKey` 老板键、纯异步 `ShowWindowAsync` 隐藏/恢复窗口、异步进程静音及切回上一个工作窗口；**所有高存在感或可能触发反作弊/杀软启发式误报的功能均改为默认关闭（Opt-in，需在界面手动勾选才会启动对应钩子或轮询线程）**：
 
-### 方式一：GitHub Actions 云端自动编译（推荐，无需安装 Python）
+| 功能 | v1.3.0 默认状态 | 说明 |
+| :--- | :---: | :--- |
+| 系统原生老板键（`RegisterHotKey`） | **开启** | 非钩子、低占用、免误报 |
+| 纯异步隐藏/恢复（`ShowWindowAsync`） | **开启** | 移除常规触发时的同步 `ShowWindow` 兜底，杜绝阻塞 |
+| 隐藏时异步静音游戏进程（后台线程 COM） | **开启** | 不阻塞老板键主流程 |
+| 隐藏后切回上一个工作窗口 | **开启** | 原窗口失效时轻量 `PostMessageW` 显示桌面 |
+| `Win` 键屏蔽（`WH_KEYBOARD_LL` 低级钩子） | **关闭（Opt-in）** | 关闭时完全不安装钩子，消除 GIL 卡顿与反作弊特征 |
+| 聊天输入法自动切换（50Hz `GetAsyncKeyState`） | **关闭（Opt-in）** | 关闭时不启动按键轮询线程 |
+| 鼠标左右键同时按触发（40Hz 轮询） | **关闭（Opt-in）** | 关闭时不启动鼠标轮询线程 |
+| 自动切换高性能电源计划（`powercfg`） | **关闭（Opt-in）** | 避免触发 `WM_POWERBROADCAST` 掉帧；启用后带 ≥2s 防抖合并 |
+| 开机自启动（`HKCU\...\Run`） | **关闭（Opt-in）** | 取消首次启动自动写入注册表，仅在界面勾选后生效 |
 
-1. 打开仓库顶部的 **Actions** 页面，选择 **Build Windows EXE**（推送代码到 `main` 会自动触发，也可手动点 **Run workflow**）。
-2. 编译完成后，在任务页面底部 **Artifacts** 下载 `GameFocusBoss-Windows-EXE` 解压即可运行 `GameFocusBoss.exe`。
+## 核心改动摘要（v1.3.0）
 
-### 方式二：本地一键打包（电脑装了 Python 3.10+）
+- **100% 异步隐藏/恢复与静音**：
+  - `hide_window_with_detail()` 移除常规老板键路径的同步 `user32.ShowWindow(hwnd, SW_HIDE)` 兜底，全部采用 `ShowWindowAsync`；对全屏/无边框窗口若首次异步 `SW_HIDE` 仍可见，安全尝试异步 `SW_MINIMIZE` 后再 `SW_HIDE`。
+  - `AudioController` 的 `mute_pids()` / `restore_pids()` 移至独立后台串行音频工作线程，避免 COM 枚举卡慢老板键。
+- **边界修复与精简**：
+  - `find_windows_by_processes()` 避免有标题的小型辅助窗口遮盖无标题的游戏主窗口（按面积优先并保留大尺寸主窗）。
+  - `show_desktop()` 移除 `comtypes` `Shell.Application` 依赖，改为轻量 `PostMessageW(FindWindowW("Shell_TrayWnd", None), 0x0111, 419, 0)`。
+  - `get_process_name()` 在 Windows 下优先直接调用 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`（无高权限掩码），保留 10 秒 TTL 缓存。
+  - `hide_target_games()` 正确处理 `self._ime_sm.exit_game()` 返回值。
+  - 电源计划切换后台队列增加 ≥2s 冷却与最新状态合并（coalescing），并修复退出游戏时系统调整任务的队列逻辑。
 
-1. 下载并解压项目文件。
-2. 双击运行 **`build_exe.bat`**，等待自动完成。
-3. 运行生成的 `dist\GameFocusBoss.exe`。
+## 获取方式
+
+### 方式一：GitHub Releases 直接下载
+- 主程序：**`GameFocusBoss.exe`**（PyInstaller 单文件版）
+- 可选免解压版：**`GameFocusBoss-onedir-win64.zip`**（PyInstaller `--onedir` 绿色压缩包，若杀软对单文件解压敏感推荐使用）
+
+### 方式二：GitHub Actions 云端自动编译
+打开仓库顶部的 **Actions → Build Windows EXE** 下载对应 Artifacts。
+
+### 方式三：本地一键打包（Python 3.10+）
+双击运行 **`build_exe.bat`**，生成 `dist\GameFocusBoss.exe`。
 
 ## 安全与防误报说明
 
-- 本工具仅调用 Windows 标准窗口管理、输入法切换、音频会话、轻量按键状态轮询与全局热键 API，**绝不读取或修改任何游戏进程内存**。
-- 使用 PyInstaller 打包的单文件 `.exe` 偶发可能被部分杀毒软件误报，如遇拦截可自行在本地运行 `build_exe.bat` 构建或添加信任白名单。
+- 本工具仅调用 Windows 标准窗口管理、输入法切换、音频会话与全局热键 API，**绝不读取或修改任何游戏进程内存**。
+- 使用 PyInstaller 打包的可执行文件偶发可能被部分杀毒软件误报，如遇拦截可尝试绿色解压版 `GameFocusBoss-onedir-win64.zip` 或自行本地构建。
+
+## 历史版本
+
+- **v1.2.1**：移除跨线程 `AttachThreadInput`，引入 `ShowWindowAsync` 优先与无锁 `WH_KEYBOARD_LL` 布尔快照。
+- **v1.2.0**：新增智能聊天输入法状态机、粘滞键屏蔽、高性能电源计划切换及默认切回上一个工作窗口。
+- **v1.1 / v1.0**：基础游戏防打扰、全局老板键隐藏/恢复与 `%APPDATA%` 持久化配置。
 
 ## 开源协议
 
