@@ -361,9 +361,6 @@ if IS_WINDOWS:
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.SetForegroundWindow.restype = wintypes.BOOL
 
-    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-    user32.AttachThreadInput.restype = wintypes.BOOL
-
     user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.FindWindowW.restype = wintypes.HWND
 
@@ -490,18 +487,26 @@ def is_admin() -> bool:
         return False
 
 
+_PROC_NAME_CACHE: dict[int, tuple[str, float]] = {}
+_PROC_NAME_CACHE_TTL = 10.0
+_PROC_NAME_CACHE_MAX = 256
+
+
 def get_process_name(pid: int) -> str:
-    """安全获取 PID 对应的进程可执行文件名（优先 psutil，兜底 QueryFullProcessImageNameW）。"""
+    """安全获取 PID 对应的进程可执行文件名（带 10s TTL 缓存，优先 psutil，兜底 QueryFullProcessImageNameW）。"""
     if not pid:
         return ""
+    now = time.monotonic()
+    cached = _PROC_NAME_CACHE.get(pid)
+    if cached and (now - cached[1]) < _PROC_NAME_CACHE_TTL:
+        return cached[0]
+    name = ""
     try:
-        name = psutil.Process(pid).name()
-        if name:
-            return name
+        name = psutil.Process(pid).name() or ""
     except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
         pass
 
-    if IS_WINDOWS:
+    if not name and IS_WINDOWS:
         h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if h_proc:
             try:
@@ -510,10 +515,18 @@ def get_process_name(pid: int) -> str:
                 if kernel32.QueryFullProcessImageNameW(
                     h_proc, 0, buf, ctypes.byref(buf_len)
                 ):
-                    return os.path.basename(buf.value)
+                    name = os.path.basename(buf.value)
             finally:
                 kernel32.CloseHandle(h_proc)
-    return ""
+
+    if len(_PROC_NAME_CACHE) >= _PROC_NAME_CACHE_MAX:
+        expired = [k for k, (_, ts) in _PROC_NAME_CACHE.items() if (now - ts) >= _PROC_NAME_CACHE_TTL]
+        for k in expired:
+            _PROC_NAME_CACHE.pop(k, None)
+        if len(_PROC_NAME_CACHE) >= _PROC_NAME_CACHE_MAX:
+            _PROC_NAME_CACHE.clear()
+    _PROC_NAME_CACHE[pid] = (name, now)
+    return name
 
 
 def get_window_title(hwnd: int) -> str:
@@ -652,23 +665,24 @@ def find_windows_by_processes(
 
 
 def hide_window_with_detail(hwnd: int) -> tuple[bool, str]:
-    """安全隐藏窗口并验证是否真的从可见状态变为隐藏，返回 (成功, 详情)。"""
+    """异步优先安全隐藏窗口并验证是否真的变为隐藏，返回 (成功, 详情)。"""
     if not IS_WINDOWS:
         return False, "非 Windows 环境"
     if not is_window_valid(hwnd):
         return False, f"窗口句柄无效 (hwnd={hwnd})"
 
     kernel32.SetLastError(0)
-    user32.ShowWindow(hwnd, SW_HIDE)
-    if not user32.IsWindowVisible(hwnd):
-        return True, "ShowWindow(SW_HIDE) 成功"
+    user32.ShowWindowAsync(hwnd, SW_HIDE)
+    for _ in range(6):
+        if not user32.IsWindowVisible(hwnd):
+            return True, "ShowWindowAsync(SW_HIDE) 成功"
+        time.sleep(0.02)
 
     err1 = int(kernel32.GetLastError())
     kernel32.SetLastError(0)
-    user32.ShowWindowAsync(hwnd, SW_HIDE)
-    time.sleep(0.03)
+    user32.ShowWindow(hwnd, SW_HIDE)
     if not user32.IsWindowVisible(hwnd):
-        return True, "ShowWindowAsync(SW_HIDE) 成功"
+        return True, "ShowWindow(SW_HIDE) 成功"
 
     err2 = int(kernel32.GetLastError())
     code = err2 or err1
@@ -683,26 +697,17 @@ def hide_window(hwnd: int) -> bool:
 
 
 def show_and_focus_window(hwnd: int) -> bool:
-    """恢复显示窗口并尝试将其切回前台焦点。"""
+    """异步恢复显示窗口并尝试将其切回前台焦点（不使用 AttachThreadInput，防止跨线程输入队列死锁）。"""
     if not IS_WINDOWS or not is_window_valid(hwnd):
         return False
-    user32.ShowWindow(hwnd, SW_SHOW)
+    user32.ShowWindowAsync(hwnd, SW_SHOW)
     if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.ShowWindowAsync(hwnd, SW_RESTORE)
     try:
-        fg_hwnd = user32.GetForegroundWindow()
-        cur_tid = kernel32.GetCurrentThreadId()
-        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-        if fg_tid and fg_tid != cur_tid:
-            user32.AttachThreadInput(cur_tid, fg_tid, True)
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
-        else:
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-    except Exception:
+        user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
     return True
 
 
@@ -1027,7 +1032,7 @@ def get_sticky_keys_flags() -> int | None:
 
 
 def set_sticky_keys_flags(flags: int) -> bool:
-    """设置系统粘滞键标志位（失败静默返回 False）。"""
+    """设置系统粘滞键标志位（失败静默返回 False；fWinIni=0 绝不发送同步全局广播，防止阻塞游戏）。"""
     if not IS_WINDOWS:
         return False
     try:
@@ -1068,7 +1073,7 @@ def _run_powercfg(args: list[str]) -> tuple[bool, str]:
             ["powercfg", *args],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=3,
             creationflags=creationflags,
             check=False,
         )
