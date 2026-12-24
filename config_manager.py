@@ -32,6 +32,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "block_win_key": True,
     "focus_beep": False,
     "boss_hotkey": "Ctrl+Alt+H",
+    "mouse_lr_boss_trigger": False,
+    "mouse_lr_cooldown_ms": 800,
     "mute_on_hide": True,
     "switch_to_disguise": False,
     "disguise_mode": "desktop",  # "desktop" | "process"
@@ -67,6 +69,15 @@ def load_config() -> dict[str, Any]:
 
     if not config.get("boss_hotkey"):
         config["boss_hotkey"] = DEFAULT_CONFIG["boss_hotkey"]
+
+    config["mouse_lr_boss_trigger"] = bool(
+        config.get("mouse_lr_boss_trigger", False)
+    )
+    try:
+        cooldown = int(config.get("mouse_lr_cooldown_ms", 800))
+        config["mouse_lr_cooldown_ms"] = max(300, min(5000, cooldown))
+    except (TypeError, ValueError):
+        config["mouse_lr_cooldown_ms"] = 800
 
     try:
         interval = int(config.get("poll_interval_ms", 600))
