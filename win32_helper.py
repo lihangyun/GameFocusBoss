@@ -41,6 +41,10 @@ VK_LBUTTON = 0x01
 VK_RBUTTON = 0x02
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
+VK_RETURN = 0x0D
+VK_MENU = 0x12
+VK_ESCAPE = 0x1B
+LANG_CHINESE_PRIMARY = 0x04
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -114,6 +118,72 @@ class WindowInfo:
     pid: int
     process_name: str
     title: str
+def is_chinese_hkl(hkl: int) -> bool:
+    """判断键盘布局句柄是否属于中文主语言区。"""
+    return (int(hkl) & 0x3FF) == LANG_CHINESE_PRIMARY
+
+
+class ChatImeStateMachine:
+    """纯逻辑聊天打字输入法状态机（combat <-> chat）。"""
+
+    def __init__(self, en_hkl: int = 0) -> None:
+        self.en_hkl: int = int(en_hkl) if en_hkl else 0
+        self.in_game: bool = False
+        self.current_hwnd: int = 0
+        self.saved_hkl: int = 0
+        self.chat_mode: bool = False
+
+    def enter_game(self, hwnd: int, current_hkl: int, fallback_zh_hkl: int = 0) -> int:
+        """刚切入游戏窗口时记录原 HKL 并返回需要切换的英文 HKL（0 表示无需切换）。"""
+        self.in_game = True
+        self.current_hwnd = int(hwnd) if hwnd else 0
+        self.chat_mode = False
+        cur = int(current_hkl) if current_hkl else 0
+        if cur:
+            self.saved_hkl = cur
+        elif fallback_zh_hkl and not self.saved_hkl:
+            self.saved_hkl = int(fallback_zh_hkl)
+        return self.en_hkl
+
+    def preferred_chinese_hkl(self, fallback_zh_hkl: int = 0) -> int:
+        """优先返回进入游戏前记录的中文 HKL，否则回退到系统已安装的中文 HKL。"""
+        if self.saved_hkl and is_chinese_hkl(self.saved_hkl):
+            return self.saved_hkl
+        fb = int(fallback_zh_hkl) if fallback_zh_hkl else 0
+        if fb and is_chinese_hkl(fb):
+            return fb
+        return self.saved_hkl or fb
+
+    def on_enter(self, alt_down: bool = False, fallback_zh_hkl: int = 0) -> int:
+        """处理 Enter 按键：Alt+Enter 忽略；战斗态->聊天态切中文，聊天态->战斗态切英文。"""
+        if not self.in_game or alt_down:
+            return 0
+        if not self.chat_mode:
+            self.chat_mode = True
+            return self.preferred_chinese_hkl(fallback_zh_hkl)
+        self.chat_mode = False
+        return self.en_hkl
+
+    def on_escape(self) -> int:
+        """仅聊天态时退回战斗态并切英文。"""
+        if not self.in_game or not self.chat_mode:
+            return 0
+        self.chat_mode = False
+        return self.en_hkl
+
+    def reset_to_combat(self) -> int:
+        """手动复位为战斗态（英文）。"""
+        self.chat_mode = False
+        return self.en_hkl if self.in_game else 0
+
+    def exit_game(self) -> int:
+        """离开游戏焦点，返回需要还原的进入前 HKL（0 表示无需还原）。"""
+        restore = self.saved_hkl
+        self.in_game = False
+        self.current_hwnd = 0
+        self.saved_hkl = 0
+        self.chat_mode = False
+        return restore
 
 
 def normalize_proc_name(name: str) -> str:
@@ -323,7 +393,8 @@ if IS_WINDOWS:
 
     user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
     user32.GetKeyboardLayout.restype = wintypes.HKL
-
+    user32.GetKeyboardLayoutList.argtypes = [ctypes.c_int, ctypes.POINTER(wintypes.HKL)]
+    user32.GetKeyboardLayoutList.restype = ctypes.c_int
     user32.LoadKeyboardLayoutW.argtypes = [wintypes.LPCWSTR, wintypes.UINT]
     user32.LoadKeyboardLayoutW.restype = wintypes.HKL
 
@@ -898,3 +969,88 @@ class GlobalHotkeyListener:
                 user32.UnregisterHotKey(None, self.HOTKEY_ID)
             except Exception:
                 pass
+
+def find_chinese_hkl() -> int:
+    """通过 GetKeyboardLayoutList 查找系统已安装的中文键盘布局句柄。"""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        count = int(user32.GetKeyboardLayoutList(0, None))
+        if count <= 0:
+            return 0
+        arr_type = wintypes.HKL * count
+        arr = arr_type()
+        got = int(user32.GetKeyboardLayoutList(count, arr))
+        for i in range(max(0, got)):
+            hkl_val = int(arr[i] or 0)
+            if hkl_val and is_chinese_hkl(hkl_val):
+                return hkl_val
+    except Exception:
+        return 0
+    return 0
+
+
+class ChatImeKeyListener:
+    """非侵入式边沿检测监听线程：仅轮询 Enter / Esc / Alt，绝不吞键或干扰 Shift 选词。"""
+
+    def __init__(
+        self,
+        on_enter: Callable[[bool], None],
+        on_escape: Callable[[], None],
+        is_active: Callable[[], bool],
+        poll_interval: float = 0.02,
+    ) -> None:
+        self._on_enter = on_enter
+        self._on_escape = on_escape
+        self._is_active = is_active
+        self._poll_interval = max(0.01, float(poll_interval))
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if not IS_WINDOWS:
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="ChatImeKeyListener",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+
+    def _run(self) -> None:
+        prev_enter = False
+        prev_escape = False
+        while not self._stop_event.is_set():
+            try:
+                if not self._is_active():
+                    prev_enter = False
+                    prev_escape = False
+                    self._stop_event.wait(self._poll_interval * 2)
+                    continue
+                enter_down = bool(user32.GetAsyncKeyState(VK_RETURN) & 0x8000)
+                escape_down = bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+                alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                if enter_down and not prev_enter:
+                    try:
+                        self._on_enter(alt_down)
+                    except Exception as exc:
+                        logger.warning("聊天 Enter 回调异常: %s", exc)
+                if escape_down and not prev_escape:
+                    try:
+                        self._on_escape()
+                    except Exception as exc:
+                        logger.warning("聊天 Esc 回调异常: %s", exc)
+                prev_enter = enter_down
+                prev_escape = escape_down
+            except Exception:
+                pass
+            self._stop_event.wait(self._poll_interval)
