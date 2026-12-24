@@ -56,6 +56,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
     "auto_focus_mode": True,
     "auto_switch_english_ime": True,
+    "auto_chat_ime_switch": True,
     "block_win_key": True,
     "focus_beep": False,
     "boss_hotkey": "Ctrl+Alt+H",
@@ -100,7 +101,7 @@ def _normalize_config(config: dict[str, Any]) -> dict[str, Any]:
         config["poll_interval_ms"] = max(250, min(3000, interval))
     except (TypeError, ValueError):
         config["poll_interval_ms"] = 600
-
+    config["auto_chat_ime_switch"] = bool(config.get("auto_chat_ime_switch", True))
     return config
 
 
