@@ -10,7 +10,6 @@ import signal
 import sys
 import threading
 import tkinter as tk
-from pathlib import Path
 from tkinter import messagebox
 from typing import Any
 
@@ -29,6 +28,7 @@ from gui import SettingsWindow
 from win32_helper import (
     IS_WINDOWS,
     GlobalHotkeyListener,
+    MouseLRComboListener,
     WinKeyBlocker,
     find_windows_by_processes,
     focus_disguise_process,
@@ -64,7 +64,6 @@ def _make_tray_icon(state: str = "idle") -> Image.Image:
     fg, bg = colors.get(state, colors["idle"])
 
     draw.ellipse((4, 4, size - 4, size - 4), fill=fg, outline=bg, width=4)
-    # 中心简易盾牌/手柄符号点缀
     draw.rounded_rectangle((20, 22, 44, 42), radius=6, fill=bg)
     draw.ellipse((24, 27, 30, 33), fill=fg)
     draw.ellipse((34, 27, 40, 33), fill=fg)
@@ -82,6 +81,7 @@ class AppController:
         self.manual_focus_override: bool = False
         self.game_foreground_active: bool = False
         self.active_game_name: str = ""
+        self._input_paused: bool = False
         self._saved_ime_hkl: dict[int, int] = {}
         self._active_game_hwnd: int = 0
         self._en_us_hkl: int = get_english_us_hkl() if IS_WINDOWS else 0
@@ -98,11 +98,33 @@ class AppController:
         self._last_tray_state = ""
 
         self._win_blocker = WinKeyBlocker(should_block=self.should_block_win_key)
-        self._hotkey_listener = GlobalHotkeyListener(on_trigger=self.toggle_boss_key)
+        self._hotkey_listener = GlobalHotkeyListener(on_trigger=self._on_boss_trigger)
+        self._mouse_combo_listener = MouseLRComboListener(
+            on_trigger=self._on_boss_trigger,
+            is_enabled=lambda: bool(self.config.get("mouse_lr_boss_trigger", False)),
+            get_cooldown_ms=lambda: int(self.config.get("mouse_lr_cooldown_ms", 800)),
+            is_paused=lambda: self._input_paused,
+        )
 
     def attach_ui(self, root: tk.Tk, settings_win: SettingsWindow) -> None:
         self._root = root
         self._settings_win = settings_win
+
+    def set_input_paused(self, paused: bool) -> None:
+        """录制快捷键期间暂停全局热键与鼠标组合触发。"""
+        with self._lock:
+            self._input_paused = bool(paused)
+        if paused:
+            self._hotkey_listener.stop()
+        else:
+            hk = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
+            self._hotkey_listener.start(hk)
+
+    def _on_boss_trigger(self) -> None:
+        with self._lock:
+            if self._input_paused:
+                return
+        self.toggle_boss_key()
 
     def audio_available(self) -> bool:
         return self.audio.available
@@ -122,12 +144,13 @@ class AppController:
             return len(self.hidden_windows)
 
     def start(self) -> tuple[bool, str]:
-        """启动监控线程、键盘钩子与全局快捷键，并尝试恢复上次遗留的隐藏窗口。"""
+        """启动监控线程、键盘钩子、全局快捷键与鼠标左右键监听。"""
         self._recover_orphaned_windows()
         self._win_blocker.start()
         ok, err = self._hotkey_listener.start(
             str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
         )
+        self._mouse_combo_listener.start()
 
         self._stop_event.clear()
         self._poll_thread = threading.Thread(
@@ -137,18 +160,25 @@ class AppController:
         self._update_tray_icon(force=True)
         return ok, err
 
-    def apply_config(self, new_config: dict[str, Any]) -> tuple[bool, str]:
-        """保存并立即应用新配置。"""
+    def apply_config(
+        self, new_config: dict[str, Any], force_rebind: bool = False
+    ) -> tuple[bool, str]:
+        """保存并立即应用新配置（支持热更新快捷键）。"""
         with self._lock:
-            old_hotkey = self.config.get("boss_hotkey")
+            old_hotkey = str(self.config.get("boss_hotkey", ""))
             self.config = dict(new_config)
             save_config(self.config)
             new_hotkey = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
 
         ok, err = True, ""
-        if new_hotkey != old_hotkey:
+        if (
+            force_rebind
+            or new_hotkey != old_hotkey
+            or not self._hotkey_listener.is_registered
+        ):
             ok, err = self._hotkey_listener.start(new_hotkey)
 
+        self._mouse_combo_listener.start()
         self._update_tray_icon(force=True)
         self._notify_ui_refresh()
         return ok, err
@@ -412,6 +442,10 @@ class AppController:
 
         self._stop_event.set()
         try:
+            self._mouse_combo_listener.stop()
+        except Exception:
+            pass
+        try:
             self._hotkey_listener.stop()
         except Exception:
             pass
@@ -507,12 +541,10 @@ def main() -> None:
 
     sys.excepthook = _safe_excepthook
 
-    # 启动核心服务
     ok, err = controller.start()
     if not ok and err:
         messagebox.showwarning("快捷键提示", err)
 
-    # 创建系统托盘
     def _on_toggle_manual(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         controller.set_manual_focus(not controller.manual_focus_override)
 
