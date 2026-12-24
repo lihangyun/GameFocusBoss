@@ -7,7 +7,12 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
 
-from win32_helper import format_hotkey_display, list_visible_windows, parse_hotkey
+from win32_helper import (
+    format_hotkey_display,
+    is_admin,
+    list_visible_windows,
+    parse_hotkey,
+)
 
 HOTKEY_PRESETS = [
     "Ctrl+Alt+H",
@@ -103,7 +108,7 @@ def _event_to_hotkey(event: tk.Event) -> str | None:
 
 
 class SettingsWindow:
-    """设置界面：支持可视化按键录入、鼠标左右键同时按触发及托盘最小化。"""
+    """设置界面：支持可视化按键录入、鼠标左右键触发、权限提示与实时诊断日志。"""
 
     def __init__(
         self,
@@ -120,8 +125,8 @@ class SettingsWindow:
         self._record_bind_id: str | None = None
 
         self.root.title("GameFocusBoss - 游戏防打扰与老板键")
-        self.root.geometry("650x660")
-        self.root.minsize(590, 590)
+        self.root.geometry("680x740")
+        self.root.minsize(610, 640)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
 
         self._build_vars()
@@ -158,15 +163,18 @@ class SettingsWindow:
         except tk.TclError:
             pass
 
-        main = ttk.Frame(self.root, padding=14)
+        main = ttk.Frame(self.root, padding=12)
         main.pack(fill="both", expand=True)
 
-        # 顶部状态栏
-        status_frame = ttk.LabelFrame(main, text="运行状态", padding=10)
-        status_frame.pack(fill="x", pady=(0, 10))
+        # 顶部状态栏 + 管理员权限提示
+        status_frame = ttk.LabelFrame(main, text="运行状态", padding=8)
+        status_frame.pack(fill="x", pady=(0, 8))
+
+        top_row = ttk.Frame(status_frame)
+        top_row.pack(fill="x")
 
         self.lbl_status_dot = tk.Label(
-            status_frame,
+            top_row,
             text="●",
             font=("Microsoft YaHei UI", 14),
             fg="#16a34a",
@@ -174,20 +182,35 @@ class SettingsWindow:
         self.lbl_status_dot.pack(side="left", padx=(0, 6))
 
         ttk.Label(
-            status_frame,
+            top_row,
             textvariable=self.var_status_badge,
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side="left")
 
         ttk.Label(
-            status_frame,
+            top_row,
             textvariable=self.var_hidden_count,
             foreground="#555555",
         ).pack(side="right")
 
+        admin_flag = is_admin()
+        perm_text = (
+            "当前权限：管理员（可隐藏普通及管理员权限游戏窗口）"
+            if admin_flag
+            else "当前权限：普通用户（若游戏以管理员权限运行，请右键“以管理员身份运行”本工具）"
+        )
+        perm_color = "#15803d" if admin_flag else "#b45309"
+        tk.Label(
+            status_frame,
+            text=perm_text,
+            fg=perm_color,
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(4, 0))
+
         # 选项卡
         notebook = ttk.Notebook(main)
-        notebook.pack(fill="both", expand=True, pady=(0, 10))
+        notebook.pack(fill="both", expand=True, pady=(0, 8))
 
         tab_procs = ttk.Frame(notebook, padding=10)
         tab_focus = ttk.Frame(notebook, padding=10)
@@ -201,13 +224,13 @@ class SettingsWindow:
         ttk.Label(
             tab_procs,
             text="检测到以下进程处于前台时自动触发防打扰；老板键也会优先隐藏这些进程的窗口：",
-            wraplength=550,
+            wraplength=580,
         ).pack(anchor="w", pady=(0, 6))
 
         list_frame = ttk.Frame(tab_procs)
         list_frame.pack(fill="both", expand=True)
 
-        self.listbox_procs = tk.Listbox(list_frame, height=10, selectmode="extended")
+        self.listbox_procs = tk.Listbox(list_frame, height=8, selectmode="extended")
         scroll = ttk.Scrollbar(
             list_frame, orient="vertical", command=self.listbox_procs.yview
         )
@@ -257,7 +280,7 @@ class SettingsWindow:
             tab_focus,
             text="    说明：防止按 Shift 闪避/冲刺时误弹中文候选框，切出游戏或退出时自动恢复原输入法。",
             foreground="#666666",
-            wraplength=530,
+            wraplength=560,
         ).pack(anchor="w", pady=(0, 6))
 
         ttk.Checkbutton(
@@ -279,8 +302,10 @@ class SettingsWindow:
         ).pack(anchor="w", pady=4)
 
         # --- Tab 3: 老板键与隐藏 ---
-        hk_box = ttk.LabelFrame(tab_boss, text="键盘老板键设置（支持直接录制 / 预设 / 手动输入）", padding=8)
-        hk_box.pack(fill="x", pady=(0, 8))
+        hk_box = ttk.LabelFrame(
+            tab_boss, text="键盘老板键设置（支持直接录制 / 预设 / 手动输入）", padding=8
+        )
+        hk_box.pack(fill="x", pady=(0, 6))
 
         hk_row = ttk.Frame(hk_box)
         hk_row.pack(fill="x")
@@ -305,11 +330,10 @@ class SettingsWindow:
             hk_box,
             textvariable=self.var_hotkey_hint,
             foreground="#2563eb",
-        ).pack(anchor="w", pady=(6, 0))
+        ).pack(anchor="w", pady=(4, 0))
 
-        # 鼠标左右键同时按触发
         mouse_box = ttk.LabelFrame(tab_boss, text="鼠标快捷触发（可选）", padding=8)
-        mouse_box.pack(fill="x", pady=(0, 8))
+        mouse_box.pack(fill="x", pady=(0, 6))
 
         ttk.Checkbutton(
             mouse_box,
@@ -328,79 +352,86 @@ class SettingsWindow:
             textvariable=self.var_mouse_cooldown,
             width=8,
         ).pack(side="left", padx=4)
-        ttk.Label(cd_row, text="毫秒（触发后需松开双键才能再次触发）", foreground="#666666").pack(
-            side="left"
-        )
-
         ttk.Label(
-            mouse_box,
-            text="    提示：FPS / MOBA 等常需同时按左右键操作的游戏建议关闭，避免团战误隐藏。",
+            cd_row,
+            text="毫秒（触发后需松开双键才能再次触发）",
             foreground="#666666",
-            wraplength=540,
-        ).pack(anchor="w", pady=(4, 0))
+        ).pack(side="left")
 
         ttk.Checkbutton(
             tab_boss,
             text="隐藏游戏窗口时同步静音该游戏进程（避免藏了界面声音还在响）",
             variable=self.var_mute_on_hide,
-        ).pack(anchor="w", pady=3)
-
-        audio_tip = (
-            "    音频模块状态：已就绪（Windows Core Audio / pycaw）"
-            if self.controller.audio_available()
-            else "    音频模块状态：未检测到 pycaw，仅执行窗口隐藏（安装 requirements.txt 可启用静音）"
-        )
-        ttk.Label(tab_boss, text=audio_tip, foreground="#666666", wraplength=540).pack(
-            anchor="w", pady=(0, 6)
-        )
-
-        ttk.Separator(tab_boss, orient="horizontal").pack(fill="x", pady=6)
+        ).pack(anchor="w", pady=2)
 
         ttk.Checkbutton(
             tab_boss,
             text="隐藏游戏后自动切换焦点到桌面或指定“伪装/工作窗口”",
             variable=self.var_switch_disguise,
-        ).pack(anchor="w", pady=3)
+        ).pack(anchor="w", pady=2)
 
         mode_frame = ttk.Frame(tab_boss)
-        mode_frame.pack(fill="x", padx=22, pady=3)
+        mode_frame.pack(fill="x", padx=22, pady=2)
 
         ttk.Radiobutton(
             mode_frame,
             text="最小化窗口并显示桌面",
             variable=self.var_disguise_mode,
             value="desktop",
-        ).pack(anchor="w", pady=2)
+        ).pack(side="left", padx=(0, 12))
 
-        proc_mode_row = ttk.Frame(mode_frame)
-        proc_mode_row.pack(fill="x", pady=2)
         ttk.Radiobutton(
-            proc_mode_row,
-            text="切换到指定进程窗口：",
+            mode_frame,
+            text="切换到进程：",
             variable=self.var_disguise_mode,
             value="process",
         ).pack(side="left")
-        ttk.Entry(proc_mode_row, textvariable=self.var_disguise_process, width=20).pack(
-            side="left", padx=6
+        ttk.Entry(mode_frame, textvariable=self.var_disguise_process, width=18).pack(
+            side="left", padx=4
         )
-        ttk.Label(
-            proc_mode_row, text="如 chrome.exe / Code.exe", foreground="#666666"
-        ).pack(side="left")
 
-        safety_box = ttk.LabelFrame(tab_boss, text="安全兜底操作", padding=8)
-        safety_box.pack(fill="x", pady=(10, 0))
-        btn_row = ttk.Frame(safety_box)
-        btn_row.pack(fill="x")
+        # 实时诊断与测试区
+        diag_box = ttk.LabelFrame(main, text="实时诊断与测试日志", padding=6)
+        diag_box.pack(fill="x", pady=(0, 8))
+
+        diag_btns = ttk.Frame(diag_box)
+        diag_btns.pack(fill="x", pady=(0, 4))
         ttk.Button(
-            btn_row,
-            text="立即测试隐藏/恢复",
+            diag_btns,
+            text="检测当前匹配窗口",
+            command=self._on_scan_matches,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            diag_btns,
+            text="立刻测试隐藏/恢复",
             command=self._on_toggle_boss_now,
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            btn_row,
+            diag_btns,
             text="一键恢复所有隐藏窗口",
             command=self._on_restore_all,
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            diag_btns,
+            text="清空日志",
+            command=self._clear_log,
+        ).pack(side="right")
+
+        log_frame = ttk.Frame(diag_box)
+        log_frame.pack(fill="x")
+        self.txt_log = tk.Text(
+            log_frame,
+            height=6,
+            state="disabled",
+            wrap="word",
+            font=("Consolas", 9),
+        )
+        log_scroll = ttk.Scrollbar(
+            log_frame, orient="vertical", command=self.txt_log.yview
+        )
+        self.txt_log.configure(yscrollcommand=log_scroll.set)
+        self.txt_log.pack(side="left", fill="x", expand=True)
+        log_scroll.pack(side="right", fill="y")
 
         # 底部操作栏
         bottom = ttk.Frame(main)
@@ -416,19 +447,36 @@ class SettingsWindow:
             side="right"
         )
 
+    def append_log(self, line: str) -> None:
+        try:
+            self.txt_log.configure(state="normal")
+            self.txt_log.insert(tk.END, line + "\n")
+            self.txt_log.see(tk.END)
+            self.txt_log.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _clear_log(self) -> None:
+        self.txt_log.configure(state="normal")
+        self.txt_log.delete("1.0", tk.END)
+        self.txt_log.configure(state="disabled")
+
+    def _on_scan_matches(self) -> None:
+        self.controller.log_matching_windows()
+
     def _toggle_record_hotkey(self) -> None:
         if self._recording_hotkey:
-            self._stop_record_hotkey("已取消录入。")
+            self._stop_record_hotkey("已取消录入。", restart_hotkey=True)
             return
 
         self._recording_hotkey = True
-        self.controller.set_input_paused(True)
+        self.controller.set_input_paused(True, restart_hotkey=False)
         self.btn_record.configure(text="取消录入 (Esc)")
         self.var_hotkey_hint.set("请直接按下目标快捷键组合（例如 Ctrl+Alt+H、Shift+Z 或 F10）…")
         self.root.focus_force()
         self._record_bind_id = self.root.bind("<KeyPress>", self._on_record_keypress)
 
-    def _stop_record_hotkey(self, hint: str = "") -> None:
+    def _stop_record_hotkey(self, hint: str = "", restart_hotkey: bool = False) -> None:
         self._recording_hotkey = False
         if self._record_bind_id is not None:
             try:
@@ -437,7 +485,7 @@ class SettingsWindow:
                 pass
             self._record_bind_id = None
         self.btn_record.configure(text="点击录入快捷键")
-        self.controller.set_input_paused(False)
+        self.controller.set_input_paused(False, restart_hotkey=restart_hotkey)
         if hint:
             self.var_hotkey_hint.set(hint)
 
@@ -447,7 +495,7 @@ class SettingsWindow:
         if event.keysym == "Escape" and not (
             int(event.state) & (0x0004 | 0x0008 | 0x20000 | 0x0001)
         ):
-            self._stop_record_hotkey("已取消录入。")
+            self._stop_record_hotkey("已取消录入。", restart_hotkey=True)
             return "break"
 
         hk = _event_to_hotkey(event)
@@ -461,7 +509,7 @@ class SettingsWindow:
             return "break"
 
         self.var_hotkey.set(hk)
-        self._stop_record_hotkey(f"已录入：{hk}，点击下方“保存并应用”立即生效。")
+        self._stop_record_hotkey("", restart_hotkey=False)
         self._apply_hotkey_only(hk)
         return "break"
 
@@ -613,7 +661,7 @@ class SettingsWindow:
         self.refresh_status()
 
     def _on_toggle_boss_now(self) -> None:
-        self.controller.toggle_boss_key()
+        self.controller.toggle_boss_key(source="界面测试按钮")
         self.refresh_status()
 
     def _on_restore_all(self) -> None:
@@ -623,7 +671,7 @@ class SettingsWindow:
 
     def _on_save(self) -> None:
         if self._recording_hotkey:
-            self._stop_record_hotkey("")
+            self._stop_record_hotkey("", restart_hotkey=False)
 
         hotkey_raw = self.var_hotkey.get().strip()
         try:
