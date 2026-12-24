@@ -334,6 +334,12 @@ if IS_WINDOWS:
     user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.GetWindowLongW.restype = wintypes.LONG
 
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     user32.GetWindowTextLengthW.restype = ctypes.c_int
 
@@ -493,7 +499,7 @@ _PROC_NAME_CACHE_MAX = 256
 
 
 def get_process_name(pid: int) -> str:
-    """安全获取 PID 对应的进程可执行文件名（带 10s TTL 缓存，优先 psutil，兜底 QueryFullProcessImageNameW）。"""
+    """安全获取 PID 对应的进程可执行文件名（10s TTL 缓存，严格仅使用 PROCESS_QUERY_LIMITED_INFORMATION）。"""
     if not pid:
         return ""
     now = time.monotonic()
@@ -501,12 +507,7 @@ def get_process_name(pid: int) -> str:
     if cached and (now - cached[1]) < _PROC_NAME_CACHE_TTL:
         return cached[0]
     name = ""
-    try:
-        name = psutil.Process(pid).name() or ""
-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-        pass
-
-    if not name and IS_WINDOWS:
+    if IS_WINDOWS:
         h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if h_proc:
             try:
@@ -518,6 +519,11 @@ def get_process_name(pid: int) -> str:
                     name = os.path.basename(buf.value)
             finally:
                 kernel32.CloseHandle(h_proc)
+    else:
+        try:
+            name = psutil.Process(pid).name() or ""
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            pass
 
     if len(_PROC_NAME_CACHE) >= _PROC_NAME_CACHE_MAX:
         expired = [k for k, (_, ts) in _PROC_NAME_CACHE.items() if (now - ts) >= _PROC_NAME_CACHE_TTL]
@@ -617,6 +623,43 @@ def list_visible_windows(exclude_pid: int | None = None) -> list[WindowInfo]:
     return results
 
 
+def _get_window_rect_size(hwnd: int) -> tuple[int, int]:
+    """安全读取窗口宽高（失败返回 (0, 0)）。"""
+    if not IS_WINDOWS or not hwnd:
+        return 0, 0
+    try:
+        rect = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return max(0, int(rect.right - rect.left)), max(0, int(rect.bottom - rect.top))
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _select_best_process_windows(
+    candidates: list[tuple[WindowInfo, int, int, bool, bool]]
+) -> list[WindowInfo]:
+    """筛选匹配的顶层窗口：避免小型有标题辅助窗遮盖无标题的大尺寸游戏主窗。"""
+    if not candidates:
+        return []
+    large_threshold_w = 200
+    large_threshold_h = 150
+    selected: list[tuple[int, int, WindowInfo]] = []
+    fallback: list[tuple[int, int, WindowInfo]] = []
+
+    for info, w, h, has_title, is_tool in candidates:
+        area = w * h
+        is_large = (w >= large_threshold_w and h >= large_threshold_h)
+        if (has_title and not is_tool) or (is_large and not is_tool):
+            selected.append((area, 1 if has_title else 0, info))
+        else:
+            fallback.append((area, 1 if has_title else 0, info))
+
+    chosen = selected if selected else fallback
+    chosen.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in chosen]
+
+
 def find_windows_by_processes(
     process_names: set[str],
     visible_only: bool = True,
@@ -630,8 +673,7 @@ def find_windows_by_processes(
     if not target_keys:
         return []
 
-    primary: list[WindowInfo] = []
-    fallback: list[WindowInfo] = []
+    candidates: list[tuple[WindowInfo, int, int, bool, bool]] = []
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         try:
@@ -646,48 +688,68 @@ def find_windows_by_processes(
 
             title = get_window_title(hwnd)
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            is_tool = bool(ex_style & WS_EX_TOOLWINDOW)
+            w, h = _get_window_rect_size(hwnd)
             info = WindowInfo(
                 hwnd=int(hwnd),
                 pid=pid,
                 process_name=proc_name,
                 title=title or "(无标题窗口)",
             )
-            if title and not (ex_style & WS_EX_TOOLWINDOW):
-                primary.append(info)
-            else:
-                fallback.append(info)
+            candidates.append((info, w, h, bool(title), is_tool))
         except Exception:
             pass
         return True
 
     user32.EnumWindows(EnumWindowsProc(_callback), 0)
-    return primary if primary else fallback
+    return _select_best_process_windows(candidates)
+
+
+def _is_fullscreen_or_borderless(hwnd: int) -> bool:
+    """粗略判断窗口是否覆盖主屏幕（独占全屏或无边框全屏），仅调用只读 API。"""
+    try:
+        w, h = _get_window_rect_size(hwnd)
+        sw = int(user32.GetSystemMetrics(0) or 0)
+        sh = int(user32.GetSystemMetrics(1) or 0)
+        if sw > 0 and sh > 0 and w >= sw - 8 and h >= sh - 8:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def hide_window_with_detail(hwnd: int) -> tuple[bool, str]:
-    """异步优先安全隐藏窗口并验证是否真的变为隐藏，返回 (成功, 详情)。"""
+    """100% 异步安全隐藏窗口（移除同步 ShowWindow 兜底，杜绝阻塞或死锁），返回 (成功, 详情)。"""
     if not IS_WINDOWS:
         return False, "非 Windows 环境"
     if not is_window_valid(hwnd):
         return False, f"窗口句柄无效 (hwnd={hwnd})"
 
     kernel32.SetLastError(0)
+    if _is_fullscreen_or_borderless(hwnd):
+        # 独占全屏/无边框游戏先异步最小化，再异步隐藏，避免残留黑屏或光标锁定
+        user32.ShowWindowAsync(hwnd, SW_MINIMIZE)
+        time.sleep(0.03)
     user32.ShowWindowAsync(hwnd, SW_HIDE)
-    for _ in range(6):
+    for _ in range(8):
         if not user32.IsWindowVisible(hwnd):
             return True, "ShowWindowAsync(SW_HIDE) 成功"
         time.sleep(0.02)
 
     err1 = int(kernel32.GetLastError())
-    kernel32.SetLastError(0)
-    user32.ShowWindow(hwnd, SW_HIDE)
-    if not user32.IsWindowVisible(hwnd):
-        return True, "ShowWindow(SW_HIDE) 成功"
+    if err1 == 0 and is_window_valid(hwnd):
+        # 再尝试一次异步最小化 + 隐藏（仍绝不调用同步 ShowWindow）
+        user32.ShowWindowAsync(hwnd, SW_MINIMIZE)
+        time.sleep(0.03)
+        user32.ShowWindowAsync(hwnd, SW_HIDE)
+        for _ in range(4):
+            if not user32.IsWindowVisible(hwnd):
+                return True, "ShowWindowAsync(SW_MINIMIZE + SW_HIDE) 成功"
+            time.sleep(0.02)
 
-    err2 = int(kernel32.GetLastError())
-    code = err2 or err1
-    hint = "（常见原因：目标游戏以管理员权限运行，受 Windows UIPI 限制；请右键以管理员身份运行 GameFocusBoss）"
-    return False, f"隐藏后窗口仍可见，错误码={code} {hint}"
+    code = int(kernel32.GetLastError()) or err1
+    hint = "（常见原因：目标游戏消息泵繁忙或以管理员权限运行受 UIPI 限制；未执行同步 ShowWindow 以防卡死游戏）"
+    return False, f"异步隐藏后窗口仍可见，错误码={code} {hint}"
 
 
 def hide_window(hwnd: int) -> bool:
@@ -712,18 +774,15 @@ def show_and_focus_window(hwnd: int) -> bool:
 
 
 def show_desktop() -> None:
-    """模拟最小化窗口显示桌面（使用 Shell.Application COM，安全无副作用）。"""
+    """轻量异步显示桌面（直接向 Shell_TrayWnd 发送 WM_COMMAND 419，无 comtypes 依赖）。"""
     if not IS_WINDOWS:
         return
     try:
-        import comtypes.client
-
-        shell = comtypes.client.CreateObject("Shell.Application")
-        shell.MinimizeAll()
-    except Exception:
         tray = user32.FindWindowW("Shell_TrayWnd", None)
         if tray:
             user32.PostMessageW(tray, 0x0111, 419, 0)
+    except Exception:
+        pass
 
 
 def focus_disguise_process(process_name: str) -> bool:
