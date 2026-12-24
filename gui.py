@@ -127,7 +127,7 @@ class SettingsWindow:
         self._record_bind_id: str | None = None
         self._syncing = False
 
-        self.root.title("GameFocusBoss v1.2 - 游戏防打扰与老板键")
+        self.root.title("GameFocusBoss v1.2.1 - 游戏防打扰与老板键")
         self.root.geometry("700x800")
         self.root.minsize(640, 680)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
