@@ -9,9 +9,101 @@ from typing import Callable
 
 from win32_helper import format_hotkey_display, list_visible_windows, parse_hotkey
 
+HOTKEY_PRESETS = [
+    "Ctrl+Alt+H",
+    "Ctrl+Shift+B",
+    "Ctrl+`",
+    "Alt+Z",
+    "Alt+X",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+]
+
+_MODIFIER_KEYSYMS = {
+    "Control_L",
+    "Control_R",
+    "Alt_L",
+    "Alt_R",
+    "Shift_L",
+    "Shift_R",
+    "Super_L",
+    "Super_R",
+    "Win_L",
+    "Win_R",
+    "Meta_L",
+    "Meta_R",
+}
+
+_KEYSYM_NAME_MAP = {
+    "escape": "Esc",
+    "space": "Space",
+    "tab": "Tab",
+    "return": "Enter",
+    "backspace": "Backspace",
+    "insert": "Insert",
+    "delete": "Delete",
+    "home": "Home",
+    "end": "End",
+    "prior": "PageUp",
+    "next": "PageDown",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "pause": "Pause",
+    "scroll_lock": "ScrollLock",
+    "grave": "`",
+    "asciitilde": "`",
+    "minus": "-",
+    "equal": "=",
+    "bracketleft": "[",
+    "bracketright": "]",
+    "backslash": "\\",
+    "semicolon": ";",
+    "apostrophe": "'",
+    "comma": ",",
+    "period": ".",
+    "slash": "/",
+}
+
+
+def _event_to_hotkey(event: tk.Event) -> str | None:
+    """将 tkinter 按键事件转换为标准快捷键字符串，如 'Ctrl+Alt+H' 或 'F10'。"""
+    keysym = event.keysym
+    if not keysym or keysym in _MODIFIER_KEYSYMS:
+        return None
+
+    low = keysym.lower()
+    if low in _KEYSYM_NAME_MAP:
+        key_name = _KEYSYM_NAME_MAP[low]
+    elif len(keysym) == 1 and keysym.isalnum():
+        key_name = keysym.upper()
+    elif low.startswith("f") and low[1:].isdigit():
+        num = int(low[1:])
+        if 1 <= num <= 12:
+            key_name = f"F{num}"
+        else:
+            return None
+    else:
+        return None
+
+    state = int(event.state)
+    parts: list[str] = []
+    if state & 0x0004:  # Control
+        parts.append("Ctrl")
+    if state & 0x0008 or state & 0x20000:  # Alt (Win32 / Tk mask)
+        parts.append("Alt")
+    if state & 0x0001:  # Shift
+        parts.append("Shift")
+
+    parts.append(key_name)
+    return format_hotkey_display("+".join(parts))
+
 
 class SettingsWindow:
-    """设置界面：支持关闭按钮最小化到系统托盘。"""
+    """设置界面：支持可视化按键录入、鼠标左右键同时按触发及托盘最小化。"""
 
     def __init__(
         self,
@@ -24,10 +116,12 @@ class SettingsWindow:
         self.controller = controller
         self.on_hide_to_tray = on_hide_to_tray
         self.on_exit_app = on_exit_app
+        self._recording_hotkey = False
+        self._record_bind_id: str | None = None
 
         self.root.title("GameFocusBoss - 游戏防打扰与老板键")
-        self.root.geometry("620x620")
-        self.root.minsize(560, 560)
+        self.root.geometry("650x660")
+        self.root.minsize(590, 590)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
 
         self._build_vars()
@@ -43,6 +137,10 @@ class SettingsWindow:
         self.var_beep = tk.BooleanVar()
 
         self.var_hotkey = tk.StringVar()
+        self.var_hotkey_hint = tk.StringVar(value="")
+        self.var_mouse_lr = tk.BooleanVar()
+        self.var_mouse_cooldown = tk.StringVar(value="800")
+
         self.var_mute_on_hide = tk.BooleanVar()
         self.var_switch_disguise = tk.BooleanVar()
         self.var_disguise_mode = tk.StringVar(value="desktop")
@@ -103,7 +201,7 @@ class SettingsWindow:
         ttk.Label(
             tab_procs,
             text="检测到以下进程处于前台时自动触发防打扰；老板键也会优先隐藏这些进程的窗口：",
-            wraplength=520,
+            wraplength=550,
         ).pack(anchor="w", pady=(0, 6))
 
         list_frame = ttk.Frame(tab_procs)
@@ -159,7 +257,7 @@ class SettingsWindow:
             tab_focus,
             text="    说明：防止按 Shift 闪避/冲刺时误弹中文候选框，切出游戏或退出时自动恢复原输入法。",
             foreground="#666666",
-            wraplength=500,
+            wraplength=530,
         ).pack(anchor="w", pady=(0, 6))
 
         ttk.Checkbutton(
@@ -181,43 +279,91 @@ class SettingsWindow:
         ).pack(anchor="w", pady=4)
 
         # --- Tab 3: 老板键与隐藏 ---
-        hk_frame = ttk.Frame(tab_boss)
-        hk_frame.pack(fill="x", pady=(4, 10))
-        ttk.Label(hk_frame, text="老板键全局快捷键：").pack(side="left")
-        ttk.Entry(hk_frame, textvariable=self.var_hotkey, width=22).pack(
-            side="left", padx=(6, 8)
+        hk_box = ttk.LabelFrame(tab_boss, text="键盘老板键设置（支持直接录制 / 预设 / 手动输入）", padding=8)
+        hk_box.pack(fill="x", pady=(0, 8))
+
+        hk_row = ttk.Frame(hk_box)
+        hk_row.pack(fill="x")
+
+        ttk.Label(hk_row, text="当前快捷键：").pack(side="left")
+        self.combo_hotkey = ttk.Combobox(
+            hk_row,
+            textvariable=self.var_hotkey,
+            values=HOTKEY_PRESETS,
+            width=18,
         )
+        self.combo_hotkey.pack(side="left", padx=(4, 8))
+
+        self.btn_record = ttk.Button(
+            hk_row,
+            text="点击录入快捷键",
+            command=self._toggle_record_hotkey,
+        )
+        self.btn_record.pack(side="left", padx=(0, 8))
+
         ttk.Label(
-            hk_frame,
-            text="示例：Ctrl+Alt+H、Ctrl+Shift+B、F10",
+            hk_box,
+            textvariable=self.var_hotkey_hint,
+            foreground="#2563eb",
+        ).pack(anchor="w", pady=(6, 0))
+
+        # 鼠标左右键同时按触发
+        mouse_box = ttk.LabelFrame(tab_boss, text="鼠标快捷触发（可选）", padding=8)
+        mouse_box.pack(fill="x", pady=(0, 8))
+
+        ttk.Checkbutton(
+            mouse_box,
+            text="启用鼠标左右键同时按触发老板键",
+            variable=self.var_mouse_lr,
+        ).pack(anchor="w", pady=(0, 4))
+
+        cd_row = ttk.Frame(mouse_box)
+        cd_row.pack(fill="x")
+        ttk.Label(cd_row, text="    防误触冷却时间：").pack(side="left")
+        ttk.Spinbox(
+            cd_row,
+            from_=300,
+            to=5000,
+            increment=100,
+            textvariable=self.var_mouse_cooldown,
+            width=8,
+        ).pack(side="left", padx=4)
+        ttk.Label(cd_row, text="毫秒（触发后需松开双键才能再次触发）", foreground="#666666").pack(
+            side="left"
+        )
+
+        ttk.Label(
+            mouse_box,
+            text="    提示：FPS / MOBA 等常需同时按左右键操作的游戏建议关闭，避免团战误隐藏。",
             foreground="#666666",
-        ).pack(side="left")
+            wraplength=540,
+        ).pack(anchor="w", pady=(4, 0))
 
         ttk.Checkbutton(
             tab_boss,
             text="隐藏游戏窗口时同步静音该游戏进程（避免藏了界面声音还在响）",
             variable=self.var_mute_on_hide,
-        ).pack(anchor="w", pady=4)
+        ).pack(anchor="w", pady=3)
 
         audio_tip = (
             "    音频模块状态：已就绪（Windows Core Audio / pycaw）"
             if self.controller.audio_available()
             else "    音频模块状态：未检测到 pycaw，仅执行窗口隐藏（安装 requirements.txt 可启用静音）"
         )
-        ttk.Label(tab_boss, text=audio_tip, foreground="#666666", wraplength=520).pack(
-            anchor="w", pady=(0, 8)
+        ttk.Label(tab_boss, text=audio_tip, foreground="#666666", wraplength=540).pack(
+            anchor="w", pady=(0, 6)
         )
 
-        ttk.Separator(tab_boss, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Separator(tab_boss, orient="horizontal").pack(fill="x", pady=6)
 
         ttk.Checkbutton(
             tab_boss,
             text="隐藏游戏后自动切换焦点到桌面或指定“伪装/工作窗口”",
             variable=self.var_switch_disguise,
-        ).pack(anchor="w", pady=4)
+        ).pack(anchor="w", pady=3)
 
         mode_frame = ttk.Frame(tab_boss)
-        mode_frame.pack(fill="x", padx=22, pady=4)
+        mode_frame.pack(fill="x", padx=22, pady=3)
 
         ttk.Radiobutton(
             mode_frame,
@@ -234,7 +380,7 @@ class SettingsWindow:
             variable=self.var_disguise_mode,
             value="process",
         ).pack(side="left")
-        ttk.Entry(proc_mode_row, textvariable=self.var_disguise_process, width=22).pack(
+        ttk.Entry(proc_mode_row, textvariable=self.var_disguise_process, width=20).pack(
             side="left", padx=6
         )
         ttk.Label(
@@ -242,14 +388,7 @@ class SettingsWindow:
         ).pack(side="left")
 
         safety_box = ttk.LabelFrame(tab_boss, text="安全兜底操作", padding=8)
-        safety_box.pack(fill="x", pady=(14, 0))
-        ttk.Label(
-            safety_box,
-            text="隐藏使用 Win32 ShowWindow(SW_HIDE)，不会结束游戏进程或导致掉线；程序退出/异常时自动恢复全部窗口与音量。",
-            wraplength=500,
-            foreground="#444444",
-        ).pack(anchor="w", pady=(0, 6))
-
+        safety_box.pack(fill="x", pady=(10, 0))
         btn_row = ttk.Frame(safety_box)
         btn_row.pack(fill="x")
         ttk.Button(
@@ -277,6 +416,64 @@ class SettingsWindow:
             side="right"
         )
 
+    def _toggle_record_hotkey(self) -> None:
+        if self._recording_hotkey:
+            self._stop_record_hotkey("已取消录入。")
+            return
+
+        self._recording_hotkey = True
+        self.controller.set_input_paused(True)
+        self.btn_record.configure(text="取消录入 (Esc)")
+        self.var_hotkey_hint.set("请直接按下目标快捷键组合（例如 Ctrl+Alt+H、Shift+Z 或 F10）…")
+        self.root.focus_force()
+        self._record_bind_id = self.root.bind("<KeyPress>", self._on_record_keypress)
+
+    def _stop_record_hotkey(self, hint: str = "") -> None:
+        self._recording_hotkey = False
+        if self._record_bind_id is not None:
+            try:
+                self.root.unbind("<KeyPress>", self._record_bind_id)
+            except Exception:
+                pass
+            self._record_bind_id = None
+        self.btn_record.configure(text="点击录入快捷键")
+        self.controller.set_input_paused(False)
+        if hint:
+            self.var_hotkey_hint.set(hint)
+
+    def _on_record_keypress(self, event: tk.Event) -> str:
+        if not self._recording_hotkey:
+            return ""
+        if event.keysym == "Escape" and not (
+            int(event.state) & (0x0004 | 0x0008 | 0x20000 | 0x0001)
+        ):
+            self._stop_record_hotkey("已取消录入。")
+            return "break"
+
+        hk = _event_to_hotkey(event)
+        if hk is None:
+            return "break"
+
+        try:
+            parse_hotkey(hk)
+        except ValueError as exc:
+            self.var_hotkey_hint.set(f"不支持该按键：{exc}")
+            return "break"
+
+        self.var_hotkey.set(hk)
+        self._stop_record_hotkey(f"已录入：{hk}，点击下方“保存并应用”立即生效。")
+        self._apply_hotkey_only(hk)
+        return "break"
+
+    def _apply_hotkey_only(self, hotkey_fmt: str) -> None:
+        new_cfg = dict(self.controller.config)
+        new_cfg["boss_hotkey"] = hotkey_fmt
+        ok, err = self.controller.apply_config(new_cfg, force_rebind=True)
+        if ok:
+            self.var_hotkey_hint.set(f"✓ 快捷键已保存并生效：{hotkey_fmt}")
+        else:
+            self.var_hotkey_hint.set(f"⚠ {err}")
+
     def sync_from_config(self) -> None:
         cfg = self.controller.config
         self.var_auto_focus.set(bool(cfg.get("auto_focus_mode", True)))
@@ -286,7 +483,13 @@ class SettingsWindow:
         self.var_beep.set(bool(cfg.get("focus_beep", False)))
         self.var_start_minimized.set(bool(cfg.get("start_minimized", False)))
 
-        self.var_hotkey.set(str(cfg.get("boss_hotkey", "Ctrl+Alt+H")))
+        hk = str(cfg.get("boss_hotkey", "Ctrl+Alt+H"))
+        self.var_hotkey.set(hk)
+        self.var_hotkey_hint.set("点击“点击录入快捷键”直接按键修改；也可下拉选择或手动输入。")
+
+        self.var_mouse_lr.set(bool(cfg.get("mouse_lr_boss_trigger", False)))
+        self.var_mouse_cooldown.set(str(cfg.get("mouse_lr_cooldown_ms", 800)))
+
         self.var_mute_on_hide.set(bool(cfg.get("mute_on_hide", True)))
         self.var_switch_disguise.set(bool(cfg.get("switch_to_disguise", False)))
         self.var_disguise_mode.set(str(cfg.get("disguise_mode", "desktop")))
@@ -419,6 +622,9 @@ class SettingsWindow:
         messagebox.showinfo("恢复完成", f"已尝试恢复 {count} 个隐藏窗口并还原音量。")
 
     def _on_save(self) -> None:
+        if self._recording_hotkey:
+            self._stop_record_hotkey("")
+
         hotkey_raw = self.var_hotkey.get().strip()
         try:
             parse_hotkey(hotkey_raw)
@@ -426,6 +632,12 @@ class SettingsWindow:
         except ValueError as exc:
             messagebox.showerror("快捷键格式错误", str(exc))
             return
+
+        try:
+            cooldown_ms = max(300, min(5000, int(self.var_mouse_cooldown.get().strip())))
+        except ValueError:
+            cooldown_ms = 800
+        self.var_mouse_cooldown.set(str(cooldown_ms))
 
         procs = [
             self.listbox_procs.get(i).strip()
@@ -443,6 +655,8 @@ class SettingsWindow:
                 "focus_beep": bool(self.var_beep.get()),
                 "start_minimized": bool(self.var_start_minimized.get()),
                 "boss_hotkey": hotkey_fmt,
+                "mouse_lr_boss_trigger": bool(self.var_mouse_lr.get()),
+                "mouse_lr_cooldown_ms": cooldown_ms,
                 "mute_on_hide": bool(self.var_mute_on_hide.get()),
                 "switch_to_disguise": bool(self.var_switch_disguise.get()),
                 "disguise_mode": self.var_disguise_mode.get(),
@@ -450,10 +664,12 @@ class SettingsWindow:
             }
         )
 
-        ok, err = self.controller.apply_config(new_cfg)
+        ok, err = self.controller.apply_config(new_cfg, force_rebind=True)
         self.var_hotkey.set(hotkey_fmt)
         self.refresh_status()
         if ok:
+            self.var_hotkey_hint.set(f"✓ 快捷键已保存并生效：{hotkey_fmt}")
             messagebox.showinfo("已保存", "设置已保存并立即生效。")
         else:
+            self.var_hotkey_hint.set(f"⚠ {err}")
             messagebox.showwarning("部分设置未生效", err)
