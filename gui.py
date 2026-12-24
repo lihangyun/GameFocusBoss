@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
 
+from config_manager import CONFIG_PATH, is_autostart_enabled
 from win32_helper import (
     format_hotkey_display,
     is_admin,
@@ -108,7 +110,7 @@ def _event_to_hotkey(event: tk.Event) -> str | None:
 
 
 class SettingsWindow:
-    """设置界面：支持可视化按键录入、鼠标左右键触发、权限提示与实时诊断日志。"""
+    """设置界面：支持持久化配置展示、开机自启动、自动保存与快捷添加窗口。"""
 
     def __init__(
         self,
@@ -123,10 +125,11 @@ class SettingsWindow:
         self.on_exit_app = on_exit_app
         self._recording_hotkey = False
         self._record_bind_id: str | None = None
+        self._syncing = False
 
-        self.root.title("GameFocusBoss - 游戏防打扰与老板键")
-        self.root.geometry("680x740")
-        self.root.minsize(610, 640)
+        self.root.title("GameFocusBoss v1.1 - 游戏防打扰与老板键")
+        self.root.geometry("700x780")
+        self.root.minsize(640, 680)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
 
         self._build_vars()
@@ -140,6 +143,7 @@ class SettingsWindow:
         self.var_auto_ime = tk.BooleanVar()
         self.var_block_win = tk.BooleanVar()
         self.var_beep = tk.BooleanVar()
+        self.var_autostart = tk.BooleanVar()
 
         self.var_hotkey = tk.StringVar()
         self.var_hotkey_hint = tk.StringVar(value="")
@@ -155,6 +159,7 @@ class SettingsWindow:
 
         self.var_status_badge = tk.StringVar(value="待机中")
         self.var_hidden_count = tk.StringVar(value="当前已隐藏窗口：0")
+        self.var_autosave_status = tk.StringVar(value="")
 
     def _build_ui(self) -> None:
         style = ttk.Style(self.root)
@@ -166,8 +171,8 @@ class SettingsWindow:
         main = ttk.Frame(self.root, padding=12)
         main.pack(fill="both", expand=True)
 
-        # 顶部状态栏 + 管理员权限提示
-        status_frame = ttk.LabelFrame(main, text="运行状态", padding=8)
+        # 顶部运行状态与配置位置栏
+        status_frame = ttk.LabelFrame(main, text="运行状态与配置位置", padding=8)
         status_frame.pack(fill="x", pady=(0, 8))
 
         top_row = ttk.Frame(status_frame)
@@ -208,6 +213,19 @@ class SettingsWindow:
             justify="left",
         ).pack(fill="x", pady=(4, 0))
 
+        cfg_row = ttk.Frame(status_frame)
+        cfg_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(
+            cfg_row,
+            text=f"配置文件：{CONFIG_PATH}",
+            foreground="#444444",
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            cfg_row,
+            text="打开配置目录",
+            command=self._on_open_config_dir,
+        ).pack(side="right")
+
         # 选项卡
         notebook = ttk.Notebook(main)
         notebook.pack(fill="both", expand=True, pady=(0, 8))
@@ -217,14 +235,29 @@ class SettingsWindow:
         tab_boss = ttk.Frame(notebook, padding=10)
 
         notebook.add(tab_procs, text="游戏进程列表")
-        notebook.add(tab_focus, text="防打扰设置")
+        notebook.add(tab_focus, text="防打扰与启动")
         notebook.add(tab_boss, text="老板键与隐藏")
 
         # --- Tab 1: 游戏进程列表 ---
+        quick_bar = ttk.Frame(tab_procs)
+        quick_bar.pack(fill="x", pady=(0, 6))
+
+        ttk.Button(
+            quick_bar,
+            text="从当前运行窗口添加",
+            command=self._open_window_picker,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            quick_bar,
+            text="添加上一个前台窗口",
+            command=self._on_add_last_window,
+        ).pack(side="left")
+
         ttk.Label(
             tab_procs,
-            text="检测到以下进程处于前台时自动触发防打扰；老板键也会优先隐藏这些进程的窗口：",
-            wraplength=580,
+            text="提示：进程名匹配忽略大小写，兼容带或不带 .exe。添加/删除后会自动保存。",
+            foreground="#2563eb",
+            wraplength=620,
         ).pack(anchor="w", pady=(0, 6))
 
         list_frame = ttk.Frame(tab_procs)
@@ -249,17 +282,15 @@ class SettingsWindow:
             side="left", padx=(0, 6)
         )
         ttk.Button(add_frame, text="删除选中", command=self._on_remove_proc).pack(
-            side="left", padx=(0, 6)
+            side="left"
         )
-        ttk.Button(
-            add_frame, text="从运行窗口勾选...", command=self._open_window_picker
-        ).pack(side="left")
 
-        # --- Tab 2: 防打扰设置 ---
+        # --- Tab 2: 防打扰与启动 ---
         ttk.Checkbutton(
             tab_focus,
             text="启用自动防打扰（检测到目标游戏位于前台时自动生效）",
             variable=self.var_auto_focus,
+            command=self._auto_save,
         ).pack(anchor="w", pady=4)
 
         ttk.Checkbutton(
@@ -275,30 +306,43 @@ class SettingsWindow:
             tab_focus,
             text="进入游戏时自动切换输入法为纯英文（ENG / 美式键盘）",
             variable=self.var_auto_ime,
+            command=self._auto_save,
         ).pack(anchor="w", pady=4)
         ttk.Label(
             tab_focus,
             text="    说明：防止按 Shift 闪避/冲刺时误弹中文候选框，切出游戏或退出时自动恢复原输入法。",
             foreground="#666666",
-            wraplength=560,
+            wraplength=580,
         ).pack(anchor="w", pady=(0, 6))
 
         ttk.Checkbutton(
             tab_focus,
             text="防打扰期间屏蔽左/右 Win 键（低级键盘钩子，防止误触开始菜单）",
             variable=self.var_block_win,
+            command=self._auto_save,
         ).pack(anchor="w", pady=4)
 
         ttk.Checkbutton(
             tab_focus,
             text="切换防打扰状态时播放轻量提示音",
             variable=self.var_beep,
+            command=self._auto_save,
+        ).pack(anchor="w", pady=4)
+
+        ttk.Separator(tab_focus, orient="horizontal").pack(fill="x", pady=8)
+
+        ttk.Checkbutton(
+            tab_focus,
+            text="开机自启动（写入当前用户 HKCU 注册表，无需安装器与管理员权限）",
+            variable=self.var_autostart,
+            command=self._on_autostart_toggle,
         ).pack(anchor="w", pady=4)
 
         ttk.Checkbutton(
             tab_focus,
-            text="启动时直接最小化到系统托盘",
+            text="启动时自动最小化到系统托盘（推荐配合开机自启动使用）",
             variable=self.var_start_minimized,
+            command=self._auto_save,
         ).pack(anchor="w", pady=4)
 
         # --- Tab 3: 老板键与隐藏 ---
@@ -318,6 +362,9 @@ class SettingsWindow:
             width=18,
         )
         self.combo_hotkey.pack(side="left", padx=(4, 8))
+        self.combo_hotkey.bind("<<ComboboxSelected>>", lambda _e: self._on_hotkey_commit())
+        self.combo_hotkey.bind("<Return>", lambda _e: self._on_hotkey_commit())
+        self.combo_hotkey.bind("<FocusOut>", lambda _e: self._on_hotkey_commit())
 
         self.btn_record = ttk.Button(
             hk_row,
@@ -339,19 +386,24 @@ class SettingsWindow:
             mouse_box,
             text="启用鼠标左右键同时按触发老板键",
             variable=self.var_mouse_lr,
+            command=self._auto_save,
         ).pack(anchor="w", pady=(0, 4))
 
         cd_row = ttk.Frame(mouse_box)
         cd_row.pack(fill="x")
         ttk.Label(cd_row, text="    防误触冷却时间：").pack(side="left")
-        ttk.Spinbox(
+        spin_cd = ttk.Spinbox(
             cd_row,
             from_=300,
             to=5000,
             increment=100,
             textvariable=self.var_mouse_cooldown,
             width=8,
-        ).pack(side="left", padx=4)
+            command=self._auto_save,
+        )
+        spin_cd.pack(side="left", padx=4)
+        spin_cd.bind("<Return>", lambda _e: self._auto_save())
+        spin_cd.bind("<FocusOut>", lambda _e: self._auto_save())
         ttk.Label(
             cd_row,
             text="毫秒（触发后需松开双键才能再次触发）",
@@ -362,12 +414,14 @@ class SettingsWindow:
             tab_boss,
             text="隐藏游戏窗口时同步静音该游戏进程（避免藏了界面声音还在响）",
             variable=self.var_mute_on_hide,
+            command=self._auto_save,
         ).pack(anchor="w", pady=2)
 
         ttk.Checkbutton(
             tab_boss,
             text="隐藏游戏后自动切换焦点到桌面或指定“伪装/工作窗口”",
             variable=self.var_switch_disguise,
+            command=self._auto_save,
         ).pack(anchor="w", pady=2)
 
         mode_frame = ttk.Frame(tab_boss)
@@ -378,6 +432,7 @@ class SettingsWindow:
             text="最小化窗口并显示桌面",
             variable=self.var_disguise_mode,
             value="desktop",
+            command=self._auto_save,
         ).pack(side="left", padx=(0, 12))
 
         ttk.Radiobutton(
@@ -385,10 +440,14 @@ class SettingsWindow:
             text="切换到进程：",
             variable=self.var_disguise_mode,
             value="process",
+            command=self._auto_save,
         ).pack(side="left")
-        ttk.Entry(mode_frame, textvariable=self.var_disguise_process, width=18).pack(
-            side="left", padx=4
+        entry_disguise = ttk.Entry(
+            mode_frame, textvariable=self.var_disguise_process, width=18
         )
+        entry_disguise.pack(side="left", padx=4)
+        entry_disguise.bind("<Return>", lambda _e: self._auto_save())
+        entry_disguise.bind("<FocusOut>", lambda _e: self._auto_save())
 
         # 实时诊断与测试区
         diag_box = ttk.LabelFrame(main, text="实时诊断与测试日志", padding=6)
@@ -443,6 +502,11 @@ class SettingsWindow:
         ttk.Button(bottom, text="隐藏到托盘", command=self.on_hide_to_tray).pack(
             side="left", padx=(0, 8)
         )
+        ttk.Label(
+            bottom,
+            textvariable=self.var_autosave_status,
+            foreground="#15803d",
+        ).pack(side="left", padx=(6, 0))
         ttk.Button(bottom, text="安全退出", command=self.on_exit_app).pack(
             side="right"
         )
@@ -460,6 +524,26 @@ class SettingsWindow:
         self.txt_log.configure(state="normal")
         self.txt_log.delete("1.0", tk.END)
         self.txt_log.configure(state="disabled")
+
+    def _mark_autosaved(self) -> None:
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        self.var_autosave_status.set(f"✓ 已自动保存 ({stamp})")
+
+    def _on_open_config_dir(self) -> None:
+        ok, msg = self.controller.open_config_folder()
+        if not ok:
+            messagebox.showwarning("打开失败", msg)
+
+    def _on_autostart_toggle(self) -> None:
+        if self._syncing:
+            return
+        desired = bool(self.var_autostart.get())
+        ok, msg = self.controller.set_autostart_enabled(desired)
+        if not ok:
+            self.var_autostart.set(is_autostart_enabled())
+            messagebox.showwarning("开机自启动设置失败", msg)
+        else:
+            self._mark_autosaved()
 
     def _on_scan_matches(self) -> None:
         self.controller.log_matching_windows()
@@ -513,39 +597,60 @@ class SettingsWindow:
         self._apply_hotkey_only(hk)
         return "break"
 
+    def _on_hotkey_commit(self) -> None:
+        if self._syncing or self._recording_hotkey:
+            return
+        hotkey_raw = self.var_hotkey.get().strip()
+        if not hotkey_raw:
+            return
+        try:
+            parse_hotkey(hotkey_raw)
+            hotkey_fmt = format_hotkey_display(hotkey_raw)
+        except ValueError as exc:
+            self.var_hotkey_hint.set(f"⚠ {exc}")
+            return
+        self.var_hotkey.set(hotkey_fmt)
+        self._apply_hotkey_only(hotkey_fmt)
+
     def _apply_hotkey_only(self, hotkey_fmt: str) -> None:
         new_cfg = dict(self.controller.config)
         new_cfg["boss_hotkey"] = hotkey_fmt
-        ok, err = self.controller.apply_config(new_cfg, force_rebind=True)
+        ok, err = self.controller.apply_config(new_cfg, force_rebind=True, silent=True)
         if ok:
             self.var_hotkey_hint.set(f"✓ 快捷键已保存并生效：{hotkey_fmt}")
+            self._mark_autosaved()
         else:
             self.var_hotkey_hint.set(f"⚠ {err}")
 
     def sync_from_config(self) -> None:
-        cfg = self.controller.config
-        self.var_auto_focus.set(bool(cfg.get("auto_focus_mode", True)))
-        self.var_manual_focus.set(bool(self.controller.manual_focus_override))
-        self.var_auto_ime.set(bool(cfg.get("auto_switch_english_ime", True)))
-        self.var_block_win.set(bool(cfg.get("block_win_key", True)))
-        self.var_beep.set(bool(cfg.get("focus_beep", False)))
-        self.var_start_minimized.set(bool(cfg.get("start_minimized", False)))
+        self._syncing = True
+        try:
+            cfg = self.controller.config
+            self.var_auto_focus.set(bool(cfg.get("auto_focus_mode", True)))
+            self.var_manual_focus.set(bool(self.controller.manual_focus_override))
+            self.var_auto_ime.set(bool(cfg.get("auto_switch_english_ime", True)))
+            self.var_block_win.set(bool(cfg.get("block_win_key", True)))
+            self.var_beep.set(bool(cfg.get("focus_beep", False)))
+            self.var_start_minimized.set(bool(cfg.get("start_minimized", False)))
+            self.var_autostart.set(is_autostart_enabled())
 
-        hk = str(cfg.get("boss_hotkey", "Ctrl+Alt+H"))
-        self.var_hotkey.set(hk)
-        self.var_hotkey_hint.set("点击“点击录入快捷键”直接按键修改；也可下拉选择或手动输入。")
+            hk = str(cfg.get("boss_hotkey", "Ctrl+Alt+H"))
+            self.var_hotkey.set(hk)
+            self.var_hotkey_hint.set("点击“点击录入快捷键”直接按键修改；也可下拉选择或手动输入。")
 
-        self.var_mouse_lr.set(bool(cfg.get("mouse_lr_boss_trigger", False)))
-        self.var_mouse_cooldown.set(str(cfg.get("mouse_lr_cooldown_ms", 800)))
+            self.var_mouse_lr.set(bool(cfg.get("mouse_lr_boss_trigger", False)))
+            self.var_mouse_cooldown.set(str(cfg.get("mouse_lr_cooldown_ms", 800)))
 
-        self.var_mute_on_hide.set(bool(cfg.get("mute_on_hide", True)))
-        self.var_switch_disguise.set(bool(cfg.get("switch_to_disguise", False)))
-        self.var_disguise_mode.set(str(cfg.get("disguise_mode", "desktop")))
-        self.var_disguise_process.set(str(cfg.get("disguise_process", "chrome.exe")))
+            self.var_mute_on_hide.set(bool(cfg.get("mute_on_hide", True)))
+            self.var_switch_disguise.set(bool(cfg.get("switch_to_disguise", False)))
+            self.var_disguise_mode.set(str(cfg.get("disguise_mode", "desktop")))
+            self.var_disguise_process.set(str(cfg.get("disguise_process", "chrome.exe")))
 
-        self.listbox_procs.delete(0, tk.END)
-        for proc in cfg.get("target_processes", []):
-            self.listbox_procs.insert(tk.END, proc)
+            self.listbox_procs.delete(0, tk.END)
+            for proc in cfg.get("target_processes", []):
+                self.listbox_procs.insert(tk.END, proc)
+        finally:
+            self._syncing = False
 
     def refresh_status(self) -> None:
         focus_active = self.controller.is_focus_active()
@@ -577,12 +682,35 @@ class SettingsWindow:
         ]
         if name.lower() not in existing:
             self.listbox_procs.insert(tk.END, name)
+            self._auto_save()
         self.var_add_proc.set("")
+
+    def _on_add_last_window(self) -> None:
+        info = self.controller.get_last_external_window()
+        if not info or not info.get("process_name"):
+            messagebox.showinfo(
+                "未记录到上一个窗口",
+                "请先切换到目标游戏窗口停留 1 秒，再切回本设置界面点击该按钮。",
+            )
+            return
+        proc_name = str(info["process_name"]).strip()
+        existing = [
+            self.listbox_procs.get(i).lower() for i in range(self.listbox_procs.size())
+        ]
+        if proc_name.lower() not in existing:
+            self.listbox_procs.insert(tk.END, proc_name)
+            self._auto_save()
+            self.controller.add_log(f"已从上一个前台窗口添加：{proc_name}")
+        else:
+            self.controller.add_log(f"进程已在列表中：{proc_name}")
 
     def _on_remove_proc(self) -> None:
         selected = list(self.listbox_procs.curselection())
+        if not selected:
+            return
         for idx in reversed(selected):
             self.listbox_procs.delete(idx)
+        self._auto_save()
 
     def _open_window_picker(self) -> None:
         picker = tk.Toplevel(self.root)
@@ -643,11 +771,15 @@ class SettingsWindow:
                 self.listbox_procs.get(i).lower()
                 for i in range(self.listbox_procs.size())
             }
+            changed = False
             for proc_name, var in check_vars:
                 if var.get() and proc_name.lower() not in current:
                     self.listbox_procs.insert(tk.END, proc_name)
                     current.add(proc_name.lower())
+                    changed = True
             picker.destroy()
+            if changed:
+                self._auto_save()
 
         btn_bar = ttk.Frame(picker, padding=10)
         btn_bar.pack(fill="x")
@@ -669,17 +801,13 @@ class SettingsWindow:
         self.refresh_status()
         messagebox.showinfo("恢复完成", f"已尝试恢复 {count} 个隐藏窗口并还原音量。")
 
-    def _on_save(self) -> None:
-        if self._recording_hotkey:
-            self._stop_record_hotkey("", restart_hotkey=False)
-
+    def _collect_config(self) -> dict[str, object] | None:
         hotkey_raw = self.var_hotkey.get().strip()
         try:
             parse_hotkey(hotkey_raw)
             hotkey_fmt = format_hotkey_display(hotkey_raw)
-        except ValueError as exc:
-            messagebox.showerror("快捷键格式错误", str(exc))
-            return
+        except ValueError:
+            hotkey_fmt = str(self.controller.config.get("boss_hotkey", "Ctrl+Alt+H"))
 
         try:
             cooldown_ms = max(300, min(5000, int(self.var_mouse_cooldown.get().strip())))
@@ -711,12 +839,41 @@ class SettingsWindow:
                 "disguise_process": self.var_disguise_process.get().strip(),
             }
         )
+        return new_cfg
 
-        ok, err = self.controller.apply_config(new_cfg, force_rebind=True)
+    def _auto_save(self) -> None:
+        if self._syncing:
+            return
+        new_cfg = self._collect_config()
+        if new_cfg is None:
+            return
+        self.controller.apply_config(new_cfg, force_rebind=False, silent=True)
+        self._mark_autosaved()
+        self.refresh_status()
+
+    def _on_save(self) -> None:
+        if self._recording_hotkey:
+            self._stop_record_hotkey("", restart_hotkey=False)
+
+        hotkey_raw = self.var_hotkey.get().strip()
+        try:
+            parse_hotkey(hotkey_raw)
+            hotkey_fmt = format_hotkey_display(hotkey_raw)
+        except ValueError as exc:
+            messagebox.showerror("快捷键格式错误", str(exc))
+            return
+
+        new_cfg = self._collect_config()
+        if new_cfg is None:
+            return
+        new_cfg["boss_hotkey"] = hotkey_fmt
+
+        ok, err = self.controller.apply_config(new_cfg, force_rebind=True, silent=False)
         self.var_hotkey.set(hotkey_fmt)
         self.refresh_status()
         if ok:
             self.var_hotkey_hint.set(f"✓ 快捷键已保存并生效：{hotkey_fmt}")
+            self._mark_autosaved()
             messagebox.showinfo("已保存", "设置已保存并立即生效。")
         else:
             self.var_hotkey_hint.set(f"⚠ {err}")
