@@ -32,7 +32,13 @@
   - **老板键默认切回上一个工作窗口**（`switch_to_disguise: True`、`disguise_mode: "last_work"`）：隐藏游戏后优先切回上一个工作窗口，窗口失效时自动回退显示桌面。
   - **启动默认最小化到托盘**（`start_minimized: True`）与**温和默认开启一次开机自启动**（`autostart_default_applied: False` 标记：首次启动在 Windows 下自动开启一次 HKCU 自启动，后续若手动关闭不再强制重开）。
   - **旧版配置自动补全**：读取已有 `config.json` 时自动补全缺失的新默认字段并写回，设置迁移提示。
-
+- **v1.2.1 紧急修复**：
+  - 移除跨线程 `AttachThreadInput`，杜绝 DX9/DX11 老游戏切出/激活时输入队列死锁；
+  - `ShowWindowAsync` 异步优先隐藏/恢复窗口；
+  - `WH_KEYBOARD_LL` 低级键盘钩子改为无锁布尔快照读取，并将磁盘配置写入移出互斥锁；
+  - 粘滞键（`fWinIni=0` 无全局广播）与 `powercfg` 电源切换/还原全部移至后台异步工作线程（`CREATE_NO_WINDOW`，`timeout=3`）；
+  - `get_process_name(pid)` 新增 10 秒 TTL 缓存，降低前台轮询对游戏进程的干扰。
+  
 ## 两种获取 `GameFocusBoss.exe` 的方式（免写代码）
 
 ### 方式一：GitHub Actions 云端自动编译（推荐，无需安装 Python）
