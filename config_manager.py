@@ -4,20 +4,47 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "GameFocusBoss"
 
-def get_app_dir() -> Path:
-    """返回应用所在目录（兼容源码运行与 PyInstaller 单文件打包）。"""
+
+def get_legacy_app_dir() -> Path:
+    """返回旧版应用所在目录（兼容源码运行与 PyInstaller 单文件打包）。"""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
+def get_app_dir() -> Path:
+    """返回持久化配置目录。"""
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "GameFocusBoss"
+        return Path.home() / "AppData" / "Roaming" / "GameFocusBoss"
+    return Path.home() / ".config" / "gamefocusboss"
+
+
+def get_executable_command() -> str:
+    """返回用于开机自启动的命令字符串。"""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+    script = Path(__file__).resolve().parent / "main.py"
+    return f'"{Path(sys.executable).resolve()}" "{script}"'
+
+
 CONFIG_PATH = get_app_dir() / "config.json"
 RECOVERY_STATE_PATH = get_app_dir() / ".hidden_state.json"
+
+LEGACY_CONFIG_PATH = get_legacy_app_dir() / "config.json"
+LEGACY_RECOVERY_STATE_PATH = get_legacy_app_dir() / ".hidden_state.json"
+
+LAST_MIGRATION_MESSAGE: str = ""
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "target_processes": [
@@ -43,19 +70,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
-def load_config() -> dict[str, Any]:
-    """加载配置文件；若不存在或损坏则回退到默认配置并写回。"""
-    config = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
-        try:
-            with CONFIG_PATH.open("r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                config.update(loaded)
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    # 规范化进程名列表（去空、去重、保留原大小写展示）
+def _normalize_config(config: dict[str, Any]) -> dict[str, Any]:
+    """规范化配置字段取值。"""
     raw_procs = config.get("target_processes", [])
     seen: set[str] = set()
     cleaned: list[str] = []
@@ -88,6 +104,45 @@ def load_config() -> dict[str, Any]:
     return config
 
 
+def load_config() -> dict[str, Any]:
+    """加载持久化配置文件；支持从旧版路径自动迁移，不存在时写入默认配置。"""
+    global LAST_MIGRATION_MESSAGE
+    LAST_MIGRATION_MESSAGE = ""
+
+    config = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            with CONFIG_PATH.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                config.update(loaded)
+        except (OSError, json.JSONDecodeError):
+            pass
+    elif LEGACY_CONFIG_PATH.exists() and LEGACY_CONFIG_PATH != CONFIG_PATH:
+        try:
+            with LEGACY_CONFIG_PATH.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                config.update(loaded)
+            config = _normalize_config(config)
+            save_config(config)
+            LAST_MIGRATION_MESSAGE = (
+                f"已从旧版配置 {LEGACY_CONFIG_PATH} 自动迁移至 {CONFIG_PATH}"
+            )
+            return config
+        except (OSError, json.JSONDecodeError) as exc:
+            LAST_MIGRATION_MESSAGE = f"旧版配置迁移失败：{exc}"
+    else:
+        config = _normalize_config(config)
+        try:
+            save_config(config)
+        except OSError:
+            pass
+        return config
+
+    return _normalize_config(config)
+
+
 def save_config(config: dict[str, Any]) -> None:
     """将配置以原子方式写入本地 JSON 文件。"""
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -103,6 +158,7 @@ def save_recovery_state(items: list[dict[str, Any]]) -> None:
         clear_recovery_state()
         return
     try:
+        RECOVERY_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = RECOVERY_STATE_PATH.with_suffix(".json.tmp")
         with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(items, f, ensure_ascii=False, indent=2)
@@ -113,10 +169,13 @@ def save_recovery_state(items: list[dict[str, Any]]) -> None:
 
 def load_recovery_state() -> list[dict[str, Any]]:
     """读取上次未正常恢复的隐藏窗口记录。"""
-    if not RECOVERY_STATE_PATH.exists():
+    target_path = RECOVERY_STATE_PATH
+    if not target_path.exists() and LEGACY_RECOVERY_STATE_PATH.exists():
+        target_path = LEGACY_RECOVERY_STATE_PATH
+    if not target_path.exists():
         return []
     try:
-        with RECOVERY_STATE_PATH.open("r", encoding="utf-8") as f:
+        with target_path.open("r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, list) else []
     except (OSError, json.JSONDecodeError):
@@ -125,8 +184,69 @@ def load_recovery_state() -> list[dict[str, Any]]:
 
 def clear_recovery_state() -> None:
     """清除隐藏状态恢复文件。"""
+    for path in (RECOVERY_STATE_PATH, LEGACY_RECOVERY_STATE_PATH):
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+
+def is_autostart_enabled() -> bool:
+    """检查当前用户 HKCU 注册表是否已开启开机自启动。"""
+    if os.name != "nt":
+        return False
     try:
-        if RECOVERY_STATE_PATH.exists():
-            RECOVERY_STATE_PATH.unlink()
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return bool(str(value).strip())
     except OSError:
-        pass
+        return False
+
+
+def set_autostart(enabled: bool) -> tuple[bool, str]:
+    """设置当前用户 HKCU 注册表开机自启动（无需管理员权限）。"""
+    if os.name != "nt":
+        return False, "当前系统不支持 Windows HKCU 注册表开机自启动。"
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            AUTOSTART_REG_PATH,
+            0,
+            winreg.KEY_SET_VALUE | winreg.KEY_READ,
+        ) as key:
+            if enabled:
+                cmd = get_executable_command()
+                winreg.SetValueEx(
+                    key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, cmd
+                )
+                return True, f"已开启开机自启动（写入 HKCU 注册表 {AUTOSTART_VALUE_NAME}）。"
+            try:
+                winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+            return True, "已关闭开机自启动。"
+    except OSError as exc:
+        return False, f"修改开机自启动失败：{exc}"
+
+
+def open_config_dir() -> tuple[bool, str]:
+    """打开配置文件所在目录。"""
+    target_dir = CONFIG_PATH.parent
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(target_dir))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target_dir)])
+        else:
+            subprocess.Popen(["xdg-open", str(target_dir)])
+        return True, f"已打开配置目录：{target_dir}"
+    except OSError as exc:
+        return False, f"打开配置目录失败：{exc}"
