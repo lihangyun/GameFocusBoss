@@ -1,5 +1,6 @@
 """基于 Python 标准库 ctypes 的 Windows 原生 API 封装。
 
+严格声明所有 64 位 Win32 API 的 argtypes / restype，防止 HWND/HANDLE 截断。
 仅调用标准窗口管理、输入法切换、全局热键、轻量按键状态轮询与低级键盘钩子接口，
 绝不读取或修改任何游戏进程内存。
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import logging
+import os
 import sys
 import threading
 import time
@@ -49,6 +51,7 @@ MOD_NOREPEAT = 0x4000
 KLF_ACTIVATE = 0x00000001
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 EN_US_HKL_STR = "00000409"
 
@@ -111,6 +114,14 @@ class WindowInfo:
     pid: int
     process_name: str
     title: str
+
+
+def normalize_proc_name(name: str) -> str:
+    """统一进程名对比键：去空白、小写、兼容带或不带 .exe。"""
+    s = (name or "").strip().lower()
+    if s.endswith(".exe"):
+        s = s[:-4]
+    return s
 
 
 def parse_hotkey(hotkey_str: str) -> tuple[int, int]:
@@ -183,6 +194,7 @@ def format_hotkey_display(hotkey_str: str) -> str:
 if IS_WINDOWS:
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
+    shell32 = ctypes.windll.shell32
     ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
     class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -199,6 +211,97 @@ if IS_WINDOWS:
     )
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
+    # --- 严格声明 64 位安全的 Win32 API 签名，防止 HWND/HANDLE 被截断 ---
+    user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+
+    user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindowAsync.restype = wintypes.BOOL
+
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+
+    user32.RegisterHotKey.argtypes = [
+        wintypes.HWND,
+        ctypes.c_int,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+
+    user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.PeekMessageW.restype = wintypes.BOOL
+
+    user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.GetMessageW.restype = wintypes.BOOL
+
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+
+    user32.PostThreadMessageW.argtypes = [
+        wintypes.DWORD,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.PostThreadMessageW.restype = wintypes.BOOL
+
     user32.CallNextHookEx.argtypes = [
         wintypes.HHOOK,
         ctypes.c_int,
@@ -206,6 +309,7 @@ if IS_WINDOWS:
         wintypes.LPARAM,
     ]
     user32.CallNextHookEx.restype = ctypes.c_ssize_t
+
     user32.SetWindowsHookExW.argtypes = [
         ctypes.c_int,
         LowLevelKeyboardProc,
@@ -213,12 +317,16 @@ if IS_WINDOWS:
         wintypes.DWORD,
     ]
     user32.SetWindowsHookExW.restype = wintypes.HHOOK
+
     user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
     user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+
     user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
     user32.GetKeyboardLayout.restype = wintypes.HKL
+
     user32.LoadKeyboardLayoutW.argtypes = [wintypes.LPCWSTR, wintypes.UINT]
     user32.LoadKeyboardLayoutW.restype = wintypes.HKL
+
     user32.PostMessageW.argtypes = [
         wintypes.HWND,
         wintypes.UINT,
@@ -226,19 +334,78 @@ if IS_WINDOWS:
         wintypes.LPARAM,
     ]
     user32.PostMessageW.restype = wintypes.BOOL
+
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user32.GetAsyncKeyState.restype = ctypes.c_short
+
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    kernel32.GetLastError.argtypes = []
+    kernel32.GetLastError.restype = wintypes.DWORD
+
+    kernel32.SetLastError.argtypes = [wintypes.DWORD]
+    kernel32.SetLastError.restype = None
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+    shell32.IsUserAnAdmin.argtypes = []
+    shell32.IsUserAnAdmin.restype = wintypes.BOOL
 else:
     user32 = None
     kernel32 = None
+    shell32 = None
+
+
+def is_admin() -> bool:
+    """检查当前进程是否以管理员权限运行。"""
+    if not IS_WINDOWS:
+        return False
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
 
 def get_process_name(pid: int) -> str:
-    """安全获取 PID 对应的进程可执行文件名。"""
-    try:
-        return psutil.Process(pid).name()
-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+    """安全获取 PID 对应的进程可执行文件名（优先 psutil，兜底 QueryFullProcessImageNameW）。"""
+    if not pid:
         return ""
+    try:
+        name = psutil.Process(pid).name()
+        if name:
+            return name
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        pass
+
+    if IS_WINDOWS:
+        h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if h_proc:
+            try:
+                buf_len = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(1024)
+                if kernel32.QueryFullProcessImageNameW(
+                    h_proc, 0, buf, ctypes.byref(buf_len)
+                ):
+                    return os.path.basename(buf.value)
+            finally:
+                kernel32.CloseHandle(h_proc)
+    return ""
 
 
 def get_window_title(hwnd: int) -> str:
@@ -264,6 +431,12 @@ def is_window_valid(hwnd: int) -> bool:
     if not IS_WINDOWS or not hwnd:
         return False
     return bool(user32.IsWindow(hwnd))
+
+
+def is_window_visible(hwnd: int) -> bool:
+    if not IS_WINDOWS or not hwnd:
+        return False
+    return bool(user32.IsWindowVisible(hwnd))
 
 
 def get_foreground_window_info() -> WindowInfo | None:
@@ -328,50 +501,77 @@ def find_windows_by_processes(
     visible_only: bool = True,
     exclude_pid: int | None = None,
 ) -> list[WindowInfo]:
-    """按进程名集合（不区分大小写）查找匹配的顶层窗口。"""
+    """按进程名集合（忽略大小写及 .exe 后缀）查找匹配的顶层窗口。"""
     if not IS_WINDOWS or not process_names:
         return []
 
-    normalized = {name.strip().lower() for name in process_names if name.strip()}
-    results: list[WindowInfo] = []
+    target_keys = {normalize_proc_name(n) for n in process_names if n.strip()}
+    if not target_keys:
+        return []
+
+    primary: list[WindowInfo] = []
+    fallback: list[WindowInfo] = []
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         try:
             if visible_only and not user32.IsWindowVisible(hwnd):
                 return True
-            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            if ex_style & WS_EX_TOOLWINDOW:
-                return True
-            title = get_window_title(hwnd)
-            if not title:
-                return True
             pid = get_window_pid(hwnd)
             if not pid or (exclude_pid and pid == exclude_pid):
                 return True
             proc_name = get_process_name(pid)
-            if proc_name.lower() in normalized:
-                results.append(
-                    WindowInfo(
-                        hwnd=int(hwnd),
-                        pid=pid,
-                        process_name=proc_name,
-                        title=title,
-                    )
-                )
+            if normalize_proc_name(proc_name) not in target_keys:
+                return True
+
+            title = get_window_title(hwnd)
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            info = WindowInfo(
+                hwnd=int(hwnd),
+                pid=pid,
+                process_name=proc_name,
+                title=title or "(无标题窗口)",
+            )
+            if title and not (ex_style & WS_EX_TOOLWINDOW):
+                primary.append(info)
+            else:
+                fallback.append(info)
         except Exception:
             pass
         return True
 
     user32.EnumWindows(EnumWindowsProc(_callback), 0)
-    return results
+    return primary if primary else fallback
+
+
+def hide_window_with_detail(hwnd: int) -> tuple[bool, str]:
+    """安全隐藏窗口并验证是否真的从可见状态变为隐藏，返回 (成功, 详情)。"""
+    if not IS_WINDOWS:
+        return False, "非 Windows 环境"
+    if not is_window_valid(hwnd):
+        return False, f"窗口句柄无效 (hwnd={hwnd})"
+
+    kernel32.SetLastError(0)
+    user32.ShowWindow(hwnd, SW_HIDE)
+    if not user32.IsWindowVisible(hwnd):
+        return True, "ShowWindow(SW_HIDE) 成功"
+
+    err1 = int(kernel32.GetLastError())
+    kernel32.SetLastError(0)
+    user32.ShowWindowAsync(hwnd, SW_HIDE)
+    time.sleep(0.03)
+    if not user32.IsWindowVisible(hwnd):
+        return True, "ShowWindowAsync(SW_HIDE) 成功"
+
+    err2 = int(kernel32.GetLastError())
+    code = err2 or err1
+    hint = "（常见原因：目标游戏以管理员权限运行，受 Windows UIPI 限制；请右键以管理员身份运行 GameFocusBoss）"
+    return False, f"隐藏后窗口仍可见，错误码={code} {hint}"
 
 
 def hide_window(hwnd: int) -> bool:
     """使用 SW_HIDE 安全隐藏窗口并从任务栏移除（不终止进程）。"""
-    if not IS_WINDOWS or not is_window_valid(hwnd):
-        return False
-    user32.ShowWindow(hwnd, SW_HIDE)
-    return True
+    ok, _ = hide_window_with_detail(hwnd)
+    return ok
 
 
 def show_and_focus_window(hwnd: int) -> bool:
@@ -502,7 +702,7 @@ class WinKeyBlocker:
                 try:
                     info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                     if info.vkCode in (VK_LWIN, VK_RWIN) and self._should_block():
-                        return 1  # 吞掉 Win 键
+                        return 1
                 except Exception:
                     pass
             return user32.CallNextHookEx(self._hook_handle, n_code, w_param, l_param)
@@ -531,11 +731,7 @@ class WinKeyBlocker:
 
 
 class MouseLRComboListener:
-    """轻量轮询鼠标左右键同时按下状态（零钩子侵入、不卡顿鼠标移动）。
-
-    具备边缘触发与防连发保护：触发后必须等待左右两键全部松开，
-    且超过冷却时间后才允许再次触发。
-    """
+    """轻量轮询鼠标左右键同时按下状态（零钩子侵入、不卡顿鼠标移动）。"""
 
     def __init__(
         self,
@@ -579,8 +775,8 @@ class MouseLRComboListener:
                 continue
 
             try:
-                left_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
-                right_down = bool(user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+                left_down = bool(int(user32.GetAsyncKeyState(VK_LBUTTON)) & 0x8000)
+                right_down = bool(int(user32.GetAsyncKeyState(VK_RBUTTON)) & 0x8000)
             except Exception:
                 self._stop_event.wait(timeout=0.05)
                 continue
@@ -622,6 +818,10 @@ class GlobalHotkeyListener:
     @property
     def current_hotkey(self) -> str:
         return self._current_hotkey
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
 
     def start(self, hotkey_str: str) -> tuple[bool, str]:
         """启动或重新注册全局快捷键，返回 (是否成功, 错误信息)。"""
@@ -672,10 +872,11 @@ class GlobalHotkeyListener:
         msg = wintypes.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
 
+        kernel32.SetLastError(0)
         if user32.RegisterHotKey(None, self.HOTKEY_ID, modifiers, vk):
             self._register_ok = True
         else:
-            err = kernel32.GetLastError()
+            err = int(kernel32.GetLastError())
             self._register_ok = False
             self._last_error = (
                 f"快捷键 {self._current_hotkey} 注册失败（可能已被其他程序占用，错误码 {err}）"
