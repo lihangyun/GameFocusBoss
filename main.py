@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import datetime
 import logging
 import os
 import signal
@@ -35,7 +36,8 @@ from win32_helper import (
     get_english_us_hkl,
     get_foreground_window_info,
     get_window_hkl,
-    hide_window,
+    hide_window_with_detail,
+    is_admin,
     is_window_valid,
     play_beep,
     show_and_focus_window,
@@ -98,9 +100,11 @@ class AppController:
         self._last_tray_state = ""
 
         self._win_blocker = WinKeyBlocker(should_block=self.should_block_win_key)
-        self._hotkey_listener = GlobalHotkeyListener(on_trigger=self._on_boss_trigger)
+        self._hotkey_listener = GlobalHotkeyListener(
+            on_trigger=lambda: self._on_boss_trigger("键盘快捷键")
+        )
         self._mouse_combo_listener = MouseLRComboListener(
-            on_trigger=self._on_boss_trigger,
+            on_trigger=lambda: self._on_boss_trigger("鼠标左右键同时按"),
             is_enabled=lambda: bool(self.config.get("mouse_lr_boss_trigger", False)),
             get_cooldown_ms=lambda: int(self.config.get("mouse_lr_cooldown_ms", 800)),
             is_paused=lambda: self._input_paused,
@@ -110,21 +114,35 @@ class AppController:
         self._root = root
         self._settings_win = settings_win
 
-    def set_input_paused(self, paused: bool) -> None:
+    def add_log(self, message: str) -> None:
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {message}"
+        logger.info("%s", message)
+        if self._root is not None and self._settings_win is not None:
+            try:
+                self._root.after(0, lambda l=line: self._settings_win.append_log(l))
+            except Exception:
+                pass
+
+    def set_input_paused(self, paused: bool, restart_hotkey: bool = True) -> None:
         """录制快捷键期间暂停全局热键与鼠标组合触发。"""
         with self._lock:
             self._input_paused = bool(paused)
         if paused:
             self._hotkey_listener.stop()
-        else:
+        elif restart_hotkey:
             hk = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
-            self._hotkey_listener.start(hk)
+            ok, err = self._hotkey_listener.start(hk)
+            if ok:
+                self.add_log(f"热键已恢复监听：{hk}")
+            else:
+                self.add_log(f"热键监听失败：{err}")
 
-    def _on_boss_trigger(self) -> None:
+    def _on_boss_trigger(self, source: str) -> None:
         with self._lock:
             if self._input_paused:
                 return
-        self.toggle_boss_key()
+        self.toggle_boss_key(source=source)
 
     def audio_available(self) -> bool:
         return self.audio.available
@@ -147,9 +165,8 @@ class AppController:
         """启动监控线程、键盘钩子、全局快捷键与鼠标左右键监听。"""
         self._recover_orphaned_windows()
         self._win_blocker.start()
-        ok, err = self._hotkey_listener.start(
-            str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
-        )
+        hk = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
+        ok, err = self._hotkey_listener.start(hk)
         self._mouse_combo_listener.start()
 
         self._stop_event.clear()
@@ -158,7 +175,35 @@ class AppController:
         )
         self._poll_thread.start()
         self._update_tray_icon(force=True)
+
+        perm = "管理员" if is_admin() else "普通用户"
+        self.add_log(f"程序已启动（权限：{perm}）")
+        if ok:
+            self.add_log(f"全局老板键注册成功：{hk}")
+        else:
+            self.add_log(f"⚠ {err}")
+        self.log_matching_windows()
         return ok, err
+
+    def log_matching_windows(self) -> list[Any]:
+        with self._lock:
+            targets = set(self.config.get("target_processes", []))
+        wins = find_windows_by_processes(
+            targets, visible_only=True, exclude_pid=os.getpid()
+        )
+        if not targets:
+            self.add_log("目标进程列表为空，请先在「游戏进程列表」添加进程名。")
+        elif not wins:
+            self.add_log(
+                f"当前未匹配到可见目标窗口（已配置：{', '.join(sorted(targets))}）"
+            )
+        else:
+            desc = "；".join(
+                f"{w.process_name}[hwnd={w.hwnd}, pid={w.pid}, 标题={w.title[:24]}]"
+                for w in wins
+            )
+            self.add_log(f"匹配到 {len(wins)} 个目标窗口：{desc}")
+        return wins
 
     def apply_config(
         self, new_config: dict[str, Any], force_rebind: bool = False
@@ -177,6 +222,10 @@ class AppController:
             or not self._hotkey_listener.is_registered
         ):
             ok, err = self._hotkey_listener.start(new_hotkey)
+            if ok:
+                self.add_log(f"全局老板键已更新并注册成功：{new_hotkey}")
+            else:
+                self.add_log(f"⚠ {err}")
 
         self._mouse_combo_listener.start()
         self._update_tray_icon(force=True)
@@ -195,11 +244,12 @@ class AppController:
         self._update_tray_icon()
         self._notify_ui_refresh()
 
-    def toggle_boss_key(self) -> None:
+    def toggle_boss_key(self, source: str = "快捷键") -> None:
         """老板键核心逻辑：若已有隐藏窗口则全部恢复，否则隐藏目标游戏窗口。"""
         with self._lock:
             has_hidden = bool(self.hidden_windows)
 
+        self.add_log(f"收到老板键触发（来源：{source}）")
         if has_hidden:
             self.restore_all_hidden()
         else:
@@ -218,14 +268,17 @@ class AppController:
             targets, visible_only=True, exclude_pid=os.getpid()
         )
         if not wins:
-            logger.info("未发现运行中的目标游戏窗口。")
+            self.add_log(
+                "未找到可隐藏的可见目标窗口（请点击“检测当前匹配窗口”确认进程名是否在列表中）"
+            )
             return 0
 
         hidden_now: list[dict[str, Any]] = []
         pids_to_mute: set[int] = set()
 
         for w in wins:
-            if hide_window(w.hwnd):
+            ok, detail = hide_window_with_detail(w.hwnd)
+            if ok:
                 record = {
                     "hwnd": w.hwnd,
                     "pid": w.pid,
@@ -235,6 +288,13 @@ class AppController:
                 }
                 hidden_now.append(record)
                 pids_to_mute.add(w.pid)
+                self.add_log(
+                    f"✓ 已隐藏 {w.process_name} (hwnd={w.hwnd}, pid={w.pid}) — {detail}"
+                )
+            else:
+                self.add_log(
+                    f"✗ 隐藏失败 {w.process_name} (hwnd={w.hwnd}, pid={w.pid}) — {detail}"
+                )
 
         if not hidden_now:
             return 0
@@ -260,7 +320,6 @@ class AppController:
 
         self._update_tray_icon()
         self._notify_ui_refresh()
-        logger.info("已隐藏 %d 个游戏窗口（静音 PID: %s）。", len(hidden_now), muted_pids)
         return len(hidden_now)
 
     def restore_all_hidden(self) -> int:
@@ -295,7 +354,7 @@ class AppController:
         clear_recovery_state()
         self._update_tray_icon()
         self._notify_ui_refresh()
-        logger.info("已恢复 %d 个游戏窗口。", restored_count)
+        self.add_log(f"✓ 已恢复 {restored_count} 个隐藏窗口并还原音量")
         return restored_count
 
     def _recover_orphaned_windows(self) -> None:
@@ -334,7 +393,7 @@ class AppController:
             auto_enabled = bool(self.config.get("auto_focus_mode", True))
             auto_ime = bool(self.config.get("auto_switch_english_ime", True))
             targets = {
-                p.strip().lower()
+                p.strip().lower().removesuffix(".exe")
                 for p in self.config.get("target_processes", [])
                 if p.strip()
             }
@@ -348,7 +407,8 @@ class AppController:
             return
 
         info = get_foreground_window_info()
-        is_target = bool(info and info.process_name.lower() in targets)
+        proc_key = info.process_name.lower().removesuffix(".exe") if info else ""
+        is_target = bool(info and proc_key in targets)
 
         if is_target and info is not None:
             if not prev_active or prev_hwnd != info.hwnd:
@@ -549,7 +609,7 @@ def main() -> None:
         controller.set_manual_focus(not controller.manual_focus_override)
 
     def _on_boss_key(icon: pystray.Icon, item: pystray.MenuItem) -> None:
-        controller.toggle_boss_key()
+        controller.toggle_boss_key(source="托盘菜单")
 
     def _on_restore(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         controller.restore_all_hidden()
