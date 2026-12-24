@@ -121,12 +121,23 @@ class AppController:
         self._last_tray_state = ""
         # 供 WH_KEYBOARD_LL 低级键盘钩子零锁读取的无锁布尔快照，杜绝锁竞争导致卡顿
         self._block_win_flag: bool = False
-        # 后台异步任务队列与工作线程，用于粘滞键与 powercfg 切换/还原
-        self._sys_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        # 后台异步系统调整队列（带防抖与最新状态合并，powercfg 至少 2s 冷却）
+        self._sys_cond = threading.Condition()
+        self._sys_pending_state: dict[str, Any] | None = None
+        self._sys_stop = False
+        self._last_power_switch_ts: float = 0.0
+        self._power_cooldown_s: float = 2.0
         self._sys_worker = threading.Thread(
             target=self._sys_worker_loop, name="SysTweakWorker", daemon=True
         )
         self._sys_worker.start()
+
+        # 独立后台串行音频工作线程，避免 COM 枚举/静音阻塞老板键
+        self._audio_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._audio_worker = threading.Thread(
+            target=self._audio_worker_loop, name="AudioAsyncWorker", daemon=True
+        )
+        self._audio_worker.start()
 
         self._win_blocker = WinKeyBlocker(should_block=self.should_block_win_key)
         self._hotkey_listener = GlobalHotkeyListener(
@@ -201,24 +212,43 @@ class AppController:
 
     def _sync_block_win_flag(self) -> None:
         """同步更新供 WH_KEYBOARD_LL 零锁读取的布尔快照。"""
-        if not self.config.get("block_win_key", True):
+        if not self.config.get("block_win_key", False):
             self._block_win_flag = False
         else:
             self._block_win_flag = bool(
                 self.manual_focus_override or self.game_foreground_active
             )
 
-    def _enqueue_sys_task(self, fn: Callable[[], None]) -> None:
-        """将耗时系统调用（粘滞键 / powercfg）异步投递至后台工作线程。"""
+    def _sync_optional_listeners(self) -> None:
+        """仅在对应选项开启时启动钩子或按键轮询线程；关闭时彻底停止/卸载。"""
+        if self.config.get("block_win_key", False):
+            self._win_blocker.start()
+        else:
+            self._win_blocker.stop()
+
+        if self.config.get("mouse_lr_boss_trigger", False):
+            self._mouse_combo_listener.start()
+        else:
+            self._mouse_combo_listener.stop()
+
+        if self.config.get("auto_switch_english_ime", True) and self.config.get(
+            "auto_chat_ime_switch", False
+        ):
+            self._chat_ime_listener.start()
+        else:
+            self._chat_ime_listener.stop()
+
+    def _enqueue_audio_task(self, fn: Callable[[], None]) -> None:
+        """将 COM 音频静音/恢复异步投递至串行后台线程。"""
         try:
-            self._sys_queue.put_nowait(fn)
+            self._audio_queue.put_nowait(fn)
         except Exception:
             pass
 
-    def _sys_worker_loop(self) -> None:
+    def _audio_worker_loop(self) -> None:
         while True:
             try:
-                task = self._sys_queue.get(timeout=0.5)
+                task = self._audio_queue.get(timeout=0.5)
             except queue.Empty:
                 if self._stop_event.is_set():
                     break
@@ -228,11 +258,60 @@ class AppController:
             try:
                 task()
             except Exception as exc:
+                logger.debug("后台音频任务执行异常: %s", exc)
+
+    def _enqueue_sys_state(self, state: dict[str, Any]) -> None:
+        """投递最新系统调整目标状态（覆盖未执行的旧状态，防止快速切窗堆积）。"""
+        with self._sys_cond:
+            self._sys_pending_state = dict(state)
+            self._sys_cond.notify()
+
+    def _sys_worker_loop(self) -> None:
+        import time as _time
+
+        while True:
+            with self._sys_cond:
+                while self._sys_pending_state is None and not self._sys_stop:
+                    self._sys_cond.wait(timeout=0.5)
+                if self._sys_stop:
+                    break
+                state = self._sys_pending_state
+                assert state is not None
+                needs_power = bool(
+                    state.get("auto_high_perf") or state.get("saved_power")
+                )
+                if needs_power and self._last_power_switch_ts > 0.0:
+                    elapsed = _time.monotonic() - self._last_power_switch_ts
+                    remaining = self._power_cooldown_s - elapsed
+                    if remaining > 0.0:
+                        self._sys_cond.wait(timeout=remaining)
+                        if self._sys_stop:
+                            break
+                        state = self._sys_pending_state
+                        if state is None:
+                            continue
+                self._sys_pending_state = None
+
+            try:
+                mode = state.get("mode")
+                if mode == "enter":
+                    self._apply_enter_game_sys_tweaks(
+                        bool(state.get("disable_sticky", False)),
+                        bool(state.get("auto_high_perf", False)),
+                    )
+                elif mode == "exit":
+                    self._apply_exit_game_sys_tweaks(
+                        state.get("saved_sticky"),
+                        str(state.get("saved_power", "")),
+                    )
+            except Exception as exc:
                 logger.debug("后台系统任务执行异常: %s", exc)
 
     def _apply_enter_game_sys_tweaks(
         self, disable_sticky: bool, auto_high_perf: bool
     ) -> None:
+        import time as _time
+
         if disable_sticky:
             saved_flags = disable_sticky_keys_hotkey()
             if saved_flags is not None:
@@ -240,6 +319,7 @@ class AppController:
                     self._saved_sticky_flags = saved_flags
         if auto_high_perf:
             cur_guid = get_active_power_scheme()
+            self._last_power_switch_ts = _time.monotonic()
             if cur_guid and cur_guid != HIGH_PERF_POWER_GUID:
                 if set_active_power_scheme(HIGH_PERF_POWER_GUID):
                     with self._lock:
@@ -250,12 +330,13 @@ class AppController:
     def _apply_exit_game_sys_tweaks(
         self, saved_sticky: int | None, saved_power: str
     ) -> None:
-        if saved_sticky is not None or saved_power:
-            self._enqueue_sys_task(
-                lambda ss=saved_sticky, sp=saved_power: self._apply_exit_game_sys_tweaks(
-                    ss, sp
-                )
-            )
+        import time as _time
+
+        if saved_sticky is not None:
+            set_sticky_keys_flags(saved_sticky)
+        if saved_power:
+            set_active_power_scheme(saved_power)
+            self._last_power_switch_ts = _time.monotonic()
 
     def should_block_win_key(self) -> bool:
         return self._block_win_flag
@@ -270,7 +351,7 @@ class AppController:
                 return False
             if not self.config.get("auto_switch_english_ime", True):
                 return False
-            if not self.config.get("auto_chat_ime_switch", True):
+            if not self.config.get("auto_chat_ime_switch", False):
                 return False
             return bool(self.game_foreground_active and self._ime_sm.in_game)
 
@@ -314,7 +395,7 @@ class AppController:
         with self._lock:
             if not self.config.get("auto_switch_english_ime", True):
                 return ""
-            if not self.config.get("auto_chat_ime_switch", True):
+            if not self.config.get("auto_chat_ime_switch", False):
                 return ""
             return "聊天态-中文" if self._ime_sm.chat_mode else "战斗态-英文"
 
@@ -329,20 +410,12 @@ class AppController:
         self._notify_ui_refresh()
 
     def start(self) -> tuple[bool, str]:
-        """启动监控线程、键盘钩子、全局快捷键与鼠标左右键监听。"""
+        """启动监控线程与全局快捷键；可选钩子/轮询线程仅在用户显式启用时启动。"""
         self._recover_orphaned_windows()
-        if IS_WINDOWS and not self.config.get("autostart_default_applied", False):
-            set_autostart(True)
-            self.config["autostart_default_applied"] = True
-            save_config(self.config)
-            self.add_log(
-                "首次启动已默认开启开机自启动与启动最小化到托盘（可在设置或托盘菜单随时关闭）"
-            )
-        self._win_blocker.start()
+        self._sync_block_win_flag()
+        self._sync_optional_listeners()
         hk = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
         ok, err = self._hotkey_listener.start(hk)
-        self._mouse_combo_listener.start()
-        self._chat_ime_listener.start()
 
         self._stop_event.clear()
         self._poll_thread = threading.Thread(
@@ -353,8 +426,12 @@ class AppController:
 
         perm = "管理员" if is_admin() else "普通用户"
         autostart_state = "已开启" if is_autostart_enabled() else "未开启"
-        chat_ime_state = "已开启" if self.config.get("auto_chat_ime_switch", True) else "已关闭"
-        self.add_log(f"程序已启动（权限：{perm}，开机自启动：{autostart_state}，聊天态切换：{chat_ime_state}）")
+        win_hook_state = "已开启" if self.config.get("block_win_key", False) else "已关闭"
+        chat_ime_state = "已开启" if self.config.get("auto_chat_ime_switch", False) else "已关闭"
+        power_state = "已开启" if self.config.get("auto_high_perf_power", False) else "已关闭"
+        self.add_log(
+            f"程序已启动 v1.3.0（权限：{perm}，开机自启：{autostart_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
+        )
         self.add_log(f"持久化配置文件路径：{CONFIG_PATH}")
         if config_manager.LAST_MIGRATION_MESSAGE:
             self.add_log(f"迁移提示：{config_manager.LAST_MIGRATION_MESSAGE}")
@@ -413,8 +490,7 @@ class AppController:
             else:
                 self.add_log(f"⚠ {err}")
 
-        self._mouse_combo_listener.start()
-        self._chat_ime_listener.start()
+        self._sync_optional_listeners()
         self._update_tray_icon(force=True)
         self._notify_ui_refresh()
         return ok, err
@@ -487,20 +563,24 @@ class AppController:
         if not hidden_now:
             return 0
 
-        muted_pids: set[int] = set()
-        if mute_on_hide and pids_to_mute:
-            muted_pids = set(self.audio.mute_pids(pids_to_mute))
-
+        will_mute = bool(mute_on_hide and pids_to_mute)
         with self._lock:
+            prev_game_hwnd = self._ime_sm.current_hwnd or self._active_game_hwnd
+            auto_ime = bool(self.config.get("auto_switch_english_ime", True))
             for rec in hidden_now:
-                rec["muted"] = rec["pid"] in muted_pids
+                rec["muted"] = will_mute and (rec["pid"] in pids_to_mute)
                 self.hidden_windows[rec["hwnd"]] = rec
             self.game_foreground_active = False
             self.active_game_name = ""
             self._active_game_hwnd = 0
             self._sync_block_win_flag()
-            self._ime_sm.exit_game()
+            old_hkl = self._ime_sm.exit_game()
             recovery_snapshot = list(self.hidden_windows.values())
+        if auto_ime and old_hkl and prev_game_hwnd and is_window_valid(prev_game_hwnd):
+            switch_window_hkl(prev_game_hwnd, old_hkl)
+        if will_mute:
+            pids_snapshot = set(pids_to_mute)
+            self._enqueue_audio_task(lambda ps=pids_snapshot: self.audio.mute_pids(ps))
         save_recovery_state(recovery_snapshot)
 
         if switch_disguise:
@@ -547,9 +627,12 @@ class AppController:
                     restored_count += 1
 
         if pids_to_restore:
-            self.audio.restore_pids(pids_to_restore)
+            pids_snapshot = set(pids_to_restore)
+            self._enqueue_audio_task(
+                lambda ps=pids_snapshot: self.audio.restore_pids(ps)
+            )
         else:
-            self.audio.restore_pids()
+            self._enqueue_audio_task(lambda: self.audio.restore_pids())
 
         clear_recovery_state()
         self._update_tray_icon()
@@ -571,7 +654,10 @@ class AppController:
             if rec.get("muted") and pid:
                 pids.add(pid)
         if pids:
-            self.audio.restore_pids(pids)
+            pids_snapshot = set(pids)
+            self._enqueue_audio_task(
+                lambda ps=pids_snapshot: self.audio.restore_pids(ps)
+            )
         clear_recovery_state()
 
     def _poll_loop(self) -> None:
@@ -593,7 +679,7 @@ class AppController:
             auto_enabled = bool(self.config.get("auto_focus_mode", True))
             auto_ime = bool(self.config.get("auto_switch_english_ime", True))
             disable_sticky = bool(self.config.get("disable_sticky_keys", True))
-            auto_high_perf = bool(self.config.get("auto_high_perf_power", True))
+            auto_high_perf = bool(self.config.get("auto_high_perf_power", False))
             targets = {
                 p.strip().lower().removesuffix(".exe")
                 for p in self.config.get("target_processes", [])
@@ -647,10 +733,12 @@ class AppController:
                 if auto_ime and target_hkl and cur_hkl != target_hkl:
                     switch_window_hkl(info.hwnd, target_hkl)
                 if not prev_active and (disable_sticky or auto_high_perf):
-                    self._enqueue_sys_task(
-                        lambda ds=disable_sticky, ap=auto_high_perf: self._apply_enter_game_sys_tweaks(
-                            ds, ap
-                        )
+                    self._enqueue_sys_state(
+                        {
+                            "mode": "enter",
+                            "disable_sticky": disable_sticky,
+                            "auto_high_perf": auto_high_perf,
+                        }
                     )
 
                 if not prev_active and beep_enabled:
@@ -678,10 +766,12 @@ class AppController:
         if auto_ime and old_hkl and prev_hwnd and is_window_valid(prev_hwnd):
             switch_window_hkl(prev_hwnd, old_hkl)
         if saved_sticky is not None or saved_power:
-            self._enqueue_sys_task(
-                lambda ss=saved_sticky, sp=saved_power: self._apply_exit_game_sys_tweaks(
-                    ss, sp
-                )
+            self._enqueue_sys_state(
+                {
+                    "mode": "exit",
+                    "saved_sticky": saved_sticky,
+                    "saved_power": saved_power,
+                }
             )
 
         if beep_enabled:
@@ -701,7 +791,7 @@ class AppController:
         if self.hidden_count() > 0:
             return "hidden"
         if self.is_focus_active():
-            if self.config.get("auto_chat_ime_switch", True) and self.is_chat_typing_mode():
+            if self.config.get("auto_chat_ime_switch", False) and self.is_chat_typing_mode():
                 return "chat"
             return "focus"
         return "idle"
@@ -746,8 +836,12 @@ class AppController:
             self._saved_sticky_flags = None
             saved_power = self._saved_power_guid
             self._saved_power_guid = ""
+        with self._sys_cond:
+            self._sys_stop = True
+            self._sys_pending_state = None
+            self._sys_cond.notify_all()
         try:
-            self._sys_queue.put_nowait(None)
+            self._audio_queue.put_nowait(None)
         except Exception:
             pass
         try:
