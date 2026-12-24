@@ -57,17 +57,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_focus_mode": True,
     "auto_switch_english_ime": True,
     "auto_chat_ime_switch": True,
+    "disable_sticky_keys": True,
+    "auto_high_perf_power": True,
     "block_win_key": True,
     "focus_beep": False,
     "boss_hotkey": "Ctrl+Alt+H",
     "mouse_lr_boss_trigger": False,
     "mouse_lr_cooldown_ms": 800,
     "mute_on_hide": True,
-    "switch_to_disguise": False,
-    "disguise_mode": "desktop",  # "desktop" | "process"
+    "switch_to_disguise": True,
+    "disguise_mode": "last_work",  # "last_work" | "desktop" | "process"
     "disguise_process": "chrome.exe",
     "poll_interval_ms": 600,
-    "start_minimized": False,
+    "start_minimized": True,
+    "autostart_default_applied": False,
 }
 
 
@@ -101,7 +104,17 @@ def _normalize_config(config: dict[str, Any]) -> dict[str, Any]:
         config["poll_interval_ms"] = max(250, min(3000, interval))
     except (TypeError, ValueError):
         config["poll_interval_ms"] = 600
+
     config["auto_chat_ime_switch"] = bool(config.get("auto_chat_ime_switch", True))
+    config["disable_sticky_keys"] = bool(config.get("disable_sticky_keys", True))
+    config["auto_high_perf_power"] = bool(config.get("auto_high_perf_power", True))
+    config["switch_to_disguise"] = bool(config.get("switch_to_disguise", True))
+    config["start_minimized"] = bool(config.get("start_minimized", True))
+    config["autostart_default_applied"] = bool(
+        config.get("autostart_default_applied", False)
+    )
+    if config.get("disguise_mode") not in ("last_work", "desktop", "process"):
+        config["disguise_mode"] = "last_work"
     return config
 
 
@@ -116,7 +129,15 @@ def load_config() -> dict[str, Any]:
             with CONFIG_PATH.open("r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
+                missing_keys = [k for k in DEFAULT_CONFIG if k not in loaded]
                 config.update(loaded)
+                if missing_keys:
+                    config = _normalize_config(config)
+                    save_config(config)
+                    LAST_MIGRATION_MESSAGE = (
+                        f"已为旧配置自动补全 {len(missing_keys)} 项 v1.2 默认优化配置"
+                    )
+                    return config
         except (OSError, json.JSONDecodeError):
             pass
     elif LEGACY_CONFIG_PATH.exists() and LEGACY_CONFIG_PATH != CONFIG_PATH:
