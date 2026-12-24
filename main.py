@@ -52,6 +52,11 @@ from win32_helper import (
     show_and_focus_window,
     show_desktop,
     switch_window_hkl,
+    HIGH_PERF_POWER_GUID,
+    disable_sticky_keys_hotkey,
+    get_active_power_scheme,
+    set_active_power_scheme,
+    set_sticky_keys_flags,
 )
 
 logging.basicConfig(
@@ -94,6 +99,9 @@ class AppController:
         self.game_foreground_active: bool = False
         self.active_game_name: str = ""
         self.last_external_window: dict[str, Any] | None = None
+        self.last_work_window: dict[str, Any] | None = None
+        self._saved_sticky_flags: int | None = None
+        self._saved_power_guid: str = ""
         self._input_paused: bool = False
         self._active_game_hwnd: int = 0
         self._en_us_hkl: int = get_english_us_hkl() if IS_WINDOWS else 0
@@ -259,6 +267,13 @@ class AppController:
     def start(self) -> tuple[bool, str]:
         """启动监控线程、键盘钩子、全局快捷键与鼠标左右键监听。"""
         self._recover_orphaned_windows()
+        if IS_WINDOWS and not self.config.get("autostart_default_applied", False):
+            set_autostart(True)
+            self.config["autostart_default_applied"] = True
+            save_config(self.config)
+            self.add_log(
+                "首次启动已默认开启开机自启动与启动最小化到托盘（可在设置或托盘菜单随时关闭）"
+            )
         self._win_blocker.start()
         hk = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
         ok, err = self._hotkey_listener.start(hk)
@@ -420,7 +435,15 @@ class AppController:
             self._ime_sm.exit_game()
 
         if switch_disguise:
-            if disguise_mode == "process" and disguise_proc:
+            if disguise_mode == "last_work":
+                with self._lock:
+                    last_work = dict(self.last_work_window) if self.last_work_window else None
+                last_hwnd = int(last_work.get("hwnd", 0)) if last_work else 0
+                if last_hwnd and is_window_valid(last_hwnd):
+                    show_and_focus_window(last_hwnd)
+                else:
+                    show_desktop()
+            elif disguise_mode == "process" and disguise_proc:
                 if not focus_disguise_process(disguise_proc):
                     show_desktop()
             else:
@@ -500,6 +523,8 @@ class AppController:
         with self._lock:
             auto_enabled = bool(self.config.get("auto_focus_mode", True))
             auto_ime = bool(self.config.get("auto_switch_english_ime", True))
+            disable_sticky = bool(self.config.get("disable_sticky_keys", True))
+            auto_high_perf = bool(self.config.get("auto_high_perf_power", True))
             targets = {
                 p.strip().lower().removesuffix(".exe")
                 for p in self.config.get("target_processes", [])
@@ -526,6 +551,14 @@ class AppController:
 
         proc_key = info.process_name.lower().removesuffix(".exe") if info else ""
         is_target = bool(info and proc_key in targets)
+        if info is not None and info.pid != os.getpid() and info.process_name and not is_target:
+            with self._lock:
+                self.last_work_window = {
+                    "hwnd": info.hwnd,
+                    "pid": info.pid,
+                    "process_name": info.process_name,
+                    "title": info.title,
+                }
 
         if is_target and info is not None:
             if not prev_active or prev_hwnd != info.hwnd:
@@ -543,6 +576,20 @@ class AppController:
                     )
                 if auto_ime and target_hkl and cur_hkl != target_hkl:
                     switch_window_hkl(info.hwnd, target_hkl)
+                if not prev_active:
+                    if disable_sticky:
+                        saved_flags = disable_sticky_keys_hotkey()
+                        if saved_flags is not None:
+                            with self._lock:
+                                self._saved_sticky_flags = saved_flags
+                    if auto_high_perf:
+                        cur_guid = get_active_power_scheme()
+                        if cur_guid and cur_guid != HIGH_PERF_POWER_GUID:
+                            if set_active_power_scheme(HIGH_PERF_POWER_GUID):
+                                with self._lock:
+                                    self._saved_power_guid = cur_guid
+                            else:
+                                self.add_log("未检测到高性能电源计划或切换失败，已跳过电源切换。")
 
                 if not prev_active and beep_enabled:
                     play_beep(920, 65)
@@ -560,9 +607,17 @@ class AppController:
             self._active_game_hwnd = 0
             old_hkl = self._ime_sm.exit_game()
             auto_ime = bool(self.config.get("auto_switch_english_ime", True))
+            saved_sticky = self._saved_sticky_flags
+            self._saved_sticky_flags = None
+            saved_power = self._saved_power_guid
+            self._saved_power_guid = ""
 
         if auto_ime and old_hkl and prev_hwnd and is_window_valid(prev_hwnd):
             switch_window_hkl(prev_hwnd, old_hkl)
+        if saved_sticky is not None:
+            set_sticky_keys_flags(saved_sticky)
+        if saved_power:
+            set_active_power_scheme(saved_power)
 
         if beep_enabled:
             play_beep(600, 65)
@@ -621,6 +676,20 @@ class AppController:
             if self._shutting_down:
                 return
             self._shutting_down = True
+            saved_sticky = self._saved_sticky_flags
+            self._saved_sticky_flags = None
+            saved_power = self._saved_power_guid
+            self._saved_power_guid = ""
+        try:
+            if saved_sticky is not None:
+                set_sticky_keys_flags(saved_sticky)
+        except Exception:
+            pass
+        try:
+            if saved_power:
+                set_active_power_scheme(saved_power)
+        except Exception:
+            pass
 
         self._stop_event.set()
         try:
