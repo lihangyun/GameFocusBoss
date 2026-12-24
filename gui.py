@@ -127,8 +127,8 @@ class SettingsWindow:
         self._record_bind_id: str | None = None
         self._syncing = False
 
-        self.root.title("GameFocusBoss v1.1 - 游戏防打扰与老板键")
-        self.root.geometry("700x780")
+        self.root.title("GameFocusBoss v1.2 - 游戏防打扰与老板键")
+        self.root.geometry("700x800")
         self.root.minsize(640, 680)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
 
@@ -141,6 +141,7 @@ class SettingsWindow:
         self.var_auto_focus = tk.BooleanVar()
         self.var_manual_focus = tk.BooleanVar()
         self.var_auto_ime = tk.BooleanVar()
+        self.var_auto_chat_ime = tk.BooleanVar()
         self.var_block_win = tk.BooleanVar()
         self.var_beep = tk.BooleanVar()
         self.var_autostart = tk.BooleanVar()
@@ -304,16 +305,29 @@ class SettingsWindow:
 
         ttk.Checkbutton(
             tab_focus,
-            text="进入游戏时自动切换输入法为纯英文（ENG / 美式键盘）",
+            text="切入游戏窗口时自动切一次纯英文（不在后台高频强抢输入法）",
             variable=self.var_auto_ime,
             command=self._auto_save,
         ).pack(anchor="w", pady=4)
+        chat_ime_row = ttk.Frame(tab_focus)
+        chat_ime_row.pack(fill="x", pady=(2, 0))
+        ttk.Checkbutton(
+            chat_ime_row,
+            text="聊天打字自动切换（Enter 切中文 / Enter·Esc 切回英文）",
+            variable=self.var_auto_chat_ime,
+            command=self._auto_save,
+        ).pack(side="left")
+        ttk.Button(
+            chat_ime_row,
+            text="复位为战斗态(英文)",
+            command=self.controller.reset_chat_ime_mode,
+        ).pack(side="right")
         ttk.Label(
             tab_focus,
-            text="    说明：防止按 Shift 闪避/冲刺时误弹中文候选框，切出游戏或退出时自动恢复原输入法。",
+            text="    说明：忽略 Alt+Enter、不吞按键不干扰 Shift 选词；因游戏不暴露聊天框状态，若在菜单误按一次 Enter，再按一次 Enter/Esc 或点右侧复位按钮即可同步。",
             foreground="#666666",
             wraplength=580,
-        ).pack(anchor="w", pady=(0, 6))
+        ).pack(anchor="w", pady=(2, 6))
 
         ttk.Checkbutton(
             tab_focus,
@@ -629,6 +643,7 @@ class SettingsWindow:
             self.var_auto_focus.set(bool(cfg.get("auto_focus_mode", True)))
             self.var_manual_focus.set(bool(self.controller.manual_focus_override))
             self.var_auto_ime.set(bool(cfg.get("auto_switch_english_ime", True)))
+            self.var_auto_chat_ime.set(bool(cfg.get("auto_chat_ime_switch", True)))
             self.var_block_win.set(bool(cfg.get("block_win_key", True)))
             self.var_beep.set(bool(cfg.get("focus_beep", False)))
             self.var_start_minimized.set(bool(cfg.get("start_minimized", False)))
@@ -661,9 +676,12 @@ class SettingsWindow:
             self.lbl_status_dot.configure(fg="#d97706")
             self.var_status_badge.set(f"老板键已隐藏（{hidden_count} 个窗口隐藏中）")
         elif focus_active:
-            self.lbl_status_dot.configure(fg="#dc2626")
+            ime_label = self.controller.get_ime_mode_label()
+            is_chat = self.controller.is_chat_typing_mode() and bool(ime_label)
+            self.lbl_status_dot.configure(fg="#2563eb" if is_chat else "#dc2626")
             detail = f"：{game_name}" if game_name else "（手动锁定）"
-            self.var_status_badge.set(f"防打扰已激活{detail}")
+            ime_suffix = f" | {ime_label}" if ime_label else ""
+            self.var_status_badge.set(f"防打扰已激活{detail}{ime_suffix}")
         else:
             self.lbl_status_dot.configure(fg="#16a34a")
             self.var_status_badge.set("待机监控中（未触发防打扰）")
@@ -827,6 +845,7 @@ class SettingsWindow:
                 "target_processes": procs,
                 "auto_focus_mode": bool(self.var_auto_focus.get()),
                 "auto_switch_english_ime": bool(self.var_auto_ime.get()),
+                "auto_chat_ime_switch": bool(self.var_auto_chat_ime.get()),
                 "block_win_key": bool(self.var_block_win.get()),
                 "focus_beep": bool(self.var_beep.get()),
                 "start_minimized": bool(self.var_start_minimized.get()),
