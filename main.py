@@ -34,9 +34,12 @@ from config_manager import (
 from gui import SettingsWindow
 from win32_helper import (
     IS_WINDOWS,
+    ChatImeKeyListener,
+    ChatImeStateMachine,
     GlobalHotkeyListener,
     MouseLRComboListener,
     WinKeyBlocker,
+    find_chinese_hkl,
     find_windows_by_processes,
     focus_disguise_process,
     get_english_us_hkl,
@@ -66,7 +69,8 @@ def _make_tray_icon(state: str = "idle") -> Image.Image:
 
     colors = {
         "idle": ("#16a34a", "#dcfce7"),    # 绿色：待机监控
-        "focus": ("#dc2626", "#fee2e2"),   # 红色：防打扰已激活
+        "focus": ("#dc2626", "#fee2e2"),   # 红色：防打扰已激活（战斗态-英文）
+        "chat": ("#2563eb", "#dbeafe"),    # 蓝色：防打扰已激活（聊天态-中文）
         "hidden": ("#d97706", "#fef3c7"),  # 琥珀色：老板键隐藏中
     }
     fg, bg = colors.get(state, colors["idle"])
@@ -91,9 +95,10 @@ class AppController:
         self.active_game_name: str = ""
         self.last_external_window: dict[str, Any] | None = None
         self._input_paused: bool = False
-        self._saved_ime_hkl: dict[int, int] = {}
         self._active_game_hwnd: int = 0
         self._en_us_hkl: int = get_english_us_hkl() if IS_WINDOWS else 0
+        self._fallback_zh_hkl: int = find_chinese_hkl() if IS_WINDOWS else 0
+        self._ime_sm = ChatImeStateMachine(en_hkl=self._en_us_hkl)
 
         # {hwnd: {"pid": int, "proc_name": str, "title": str, "muted": bool}}
         self.hidden_windows: dict[int, dict[str, Any]] = {}
@@ -115,6 +120,11 @@ class AppController:
             is_enabled=lambda: bool(self.config.get("mouse_lr_boss_trigger", False)),
             get_cooldown_ms=lambda: int(self.config.get("mouse_lr_cooldown_ms", 800)),
             is_paused=lambda: self._input_paused,
+        )
+        self._chat_ime_listener = ChatImeKeyListener(
+            on_enter=self._on_chat_enter,
+            on_escape=self._on_chat_escape,
+            is_active=self._is_chat_ime_listening,
         )
 
     def attach_ui(self, root: tk.Tk, settings_win: SettingsWindow) -> None:
@@ -182,6 +192,70 @@ class AppController:
         with self._lock:
             return len(self.hidden_windows)
 
+    def _is_chat_ime_listening(self) -> bool:
+        with self._lock:
+            if self._input_paused:
+                return False
+            if not self.config.get("auto_switch_english_ime", True):
+                return False
+            if not self.config.get("auto_chat_ime_switch", True):
+                return False
+            return bool(self.game_foreground_active and self._ime_sm.in_game)
+
+    def _on_chat_enter(self, alt_down: bool) -> None:
+        if alt_down:
+            return
+        with self._lock:
+            if not self._is_chat_ime_listening():
+                return
+            hwnd = self._ime_sm.current_hwnd or self._active_game_hwnd
+            target_hkl = self._ime_sm.on_enter(
+                alt_down=alt_down,
+                fallback_zh_hkl=self._fallback_zh_hkl,
+            )
+            mode_label = "聊天态-中文" if self._ime_sm.chat_mode else "战斗态-英文"
+        if target_hkl and hwnd and is_window_valid(hwnd):
+            switch_window_hkl(hwnd, target_hkl)
+        self.add_log(f"输入法切换（Enter）：{mode_label}")
+        self._update_tray_icon()
+        self._notify_ui_refresh()
+
+    def _on_chat_escape(self) -> None:
+        with self._lock:
+            if not self._is_chat_ime_listening():
+                return
+            hwnd = self._ime_sm.current_hwnd or self._active_game_hwnd
+            target_hkl = self._ime_sm.on_escape()
+            if not target_hkl:
+                return
+        if hwnd and is_window_valid(hwnd):
+            switch_window_hkl(hwnd, target_hkl)
+        self.add_log("输入法切换（Esc）：战斗态-英文")
+        self._update_tray_icon()
+        self._notify_ui_refresh()
+
+    def is_chat_typing_mode(self) -> bool:
+        with self._lock:
+            return bool(self._ime_sm.in_game and self._ime_sm.chat_mode)
+
+    def get_ime_mode_label(self) -> str:
+        with self._lock:
+            if not self.config.get("auto_switch_english_ime", True):
+                return ""
+            if not self.config.get("auto_chat_ime_switch", True):
+                return ""
+            return "聊天态-中文" if self._ime_sm.chat_mode else "战斗态-英文"
+
+    def reset_chat_ime_mode(self) -> None:
+        with self._lock:
+            hwnd = self._ime_sm.current_hwnd or self._active_game_hwnd
+            target_hkl = self._ime_sm.reset_to_combat()
+        if target_hkl and hwnd and is_window_valid(hwnd):
+            switch_window_hkl(hwnd, target_hkl)
+        self.add_log("输入法已手动复位：战斗态-英文")
+        self._update_tray_icon(force=True)
+        self._notify_ui_refresh()
+
     def start(self) -> tuple[bool, str]:
         """启动监控线程、键盘钩子、全局快捷键与鼠标左右键监听。"""
         self._recover_orphaned_windows()
@@ -189,6 +263,7 @@ class AppController:
         hk = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
         ok, err = self._hotkey_listener.start(hk)
         self._mouse_combo_listener.start()
+        self._chat_ime_listener.start()
 
         self._stop_event.clear()
         self._poll_thread = threading.Thread(
@@ -199,7 +274,8 @@ class AppController:
 
         perm = "管理员" if is_admin() else "普通用户"
         autostart_state = "已开启" if is_autostart_enabled() else "未开启"
-        self.add_log(f"程序已启动（权限：{perm}，开机自启动：{autostart_state}）")
+        chat_ime_state = "已开启" if self.config.get("auto_chat_ime_switch", True) else "已关闭"
+        self.add_log(f"程序已启动（权限：{perm}，开机自启动：{autostart_state}，聊天态切换：{chat_ime_state}）")
         self.add_log(f"持久化配置文件路径：{CONFIG_PATH}")
         if config_manager.LAST_MIGRATION_MESSAGE:
             self.add_log(f"迁移提示：{config_manager.LAST_MIGRATION_MESSAGE}")
@@ -257,6 +333,7 @@ class AppController:
                 self.add_log(f"⚠ {err}")
 
         self._mouse_combo_listener.start()
+        self._chat_ime_listener.start()
         self._update_tray_icon(force=True)
         self._notify_ui_refresh()
         return ok, err
@@ -339,6 +416,8 @@ class AppController:
             save_recovery_state(list(self.hidden_windows.values()))
             self.game_foreground_active = False
             self.active_game_name = ""
+            self._active_game_hwnd = 0
+            self._ime_sm.exit_game()
 
         if switch_disguise:
             if disguise_mode == "process" and disguise_proc:
@@ -455,12 +534,15 @@ class AppController:
                     self.active_game_name = info.process_name
                     self._active_game_hwnd = info.hwnd
 
-                if auto_ime and self._en_us_hkl:
-                    old_hkl = get_window_hkl(info.hwnd)
-                    if old_hkl and old_hkl != self._en_us_hkl:
-                        with self._lock:
-                            self._saved_ime_hkl.setdefault(info.hwnd, old_hkl)
-                        switch_window_hkl(info.hwnd, self._en_us_hkl)
+                cur_hkl = get_window_hkl(info.hwnd) if auto_ime else 0
+                with self._lock:
+                    target_hkl = self._ime_sm.enter_game(
+                        info.hwnd,
+                        cur_hkl,
+                        fallback_zh_hkl=self._fallback_zh_hkl,
+                    )
+                if auto_ime and target_hkl and cur_hkl != target_hkl:
+                    switch_window_hkl(info.hwnd, target_hkl)
 
                 if not prev_active and beep_enabled:
                     play_beep(920, 65)
@@ -476,7 +558,7 @@ class AppController:
             self.game_foreground_active = False
             self.active_game_name = ""
             self._active_game_hwnd = 0
-            old_hkl = self._saved_ime_hkl.pop(prev_hwnd, 0)
+            old_hkl = self._ime_sm.exit_game()
             auto_ime = bool(self.config.get("auto_switch_english_ime", True))
 
         if auto_ime and old_hkl and prev_hwnd and is_window_valid(prev_hwnd):
@@ -490,16 +572,17 @@ class AppController:
 
     def _restore_all_imes(self) -> None:
         with self._lock:
-            saved = dict(self._saved_ime_hkl)
-            self._saved_ime_hkl.clear()
-        for hwnd, old_hkl in saved.items():
-            if is_window_valid(hwnd):
-                switch_window_hkl(hwnd, old_hkl)
+            hwnd = self._ime_sm.current_hwnd or self._active_game_hwnd
+            old_hkl = self._ime_sm.exit_game()
+        if old_hkl and hwnd and is_window_valid(hwnd):
+            switch_window_hkl(hwnd, old_hkl)
 
     def _tray_state_key(self) -> str:
         if self.hidden_count() > 0:
             return "hidden"
         if self.is_focus_active():
+            if self.config.get("auto_chat_ime_switch", True) and self.is_chat_typing_mode():
+                return "chat"
             return "focus"
         return "idle"
 
@@ -512,7 +595,8 @@ class AppController:
         self._last_tray_state = state
         labels = {
             "idle": "GameFocusBoss - 待机中",
-            "focus": "GameFocusBoss - 防打扰已激活",
+            "focus": "GameFocusBoss - 防打扰中（战斗态-英文）",
+            "chat": "GameFocusBoss - 防打扰中（聊天态-中文）",
             "hidden": "GameFocusBoss - 游戏已隐藏",
         }
         try:
@@ -539,6 +623,10 @@ class AppController:
             self._shutting_down = True
 
         self._stop_event.set()
+        try:
+            self._chat_ime_listener.stop()
+        except Exception:
+            pass
         try:
             self._mouse_combo_listener.stop()
         except Exception:
@@ -662,6 +750,9 @@ def main() -> None:
     def _on_restore(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         controller.restore_all_hidden()
 
+    def _on_reset_ime(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        controller.reset_chat_ime_mode()
+
     menu = pystray.Menu(
         pystray.MenuItem("打开设置界面", lambda _i, _m: show_window(), default=True),
         pystray.MenuItem(
@@ -671,6 +762,7 @@ def main() -> None:
         ),
         pystray.MenuItem("老板键：隐藏/恢复游戏", _on_boss_key),
         pystray.MenuItem("一键恢复所有隐藏窗口", _on_restore),
+        pystray.MenuItem("输入法复位：切回战斗态（英文）", _on_reset_ime),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("安全退出", lambda _i, _m: exit_app()),
     )
