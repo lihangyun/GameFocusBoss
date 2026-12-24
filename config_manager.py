@@ -46,6 +46,8 @@ LEGACY_RECOVERY_STATE_PATH = get_legacy_app_dir() / ".hidden_state.json"
 
 LAST_MIGRATION_MESSAGE: str = ""
 
+# v1.3.0 零侵入默认配置：仅保留核心安全项默认开启，
+# 高存在感功能（Win键低级钩子、聊天输入法高频轮询、电源切换、鼠标双键轮询、开机自启）全部改为默认关闭（Opt-in）。
 DEFAULT_CONFIG: dict[str, Any] = {
     "target_processes": [
         "DragonNest.exe",
@@ -56,10 +58,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
     "auto_focus_mode": True,
     "auto_switch_english_ime": True,
-    "auto_chat_ime_switch": True,
+    "auto_chat_ime_switch": False,
     "disable_sticky_keys": True,
-    "auto_high_perf_power": True,
-    "block_win_key": True,
+    "auto_high_perf_power": False,
+    "block_win_key": False,
     "focus_beep": False,
     "boss_hotkey": "Ctrl+Alt+H",
     "mouse_lr_boss_trigger": False,
@@ -70,7 +72,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "disguise_process": "chrome.exe",
     "poll_interval_ms": 600,
     "start_minimized": True,
-    "autostart_default_applied": False,
 }
 
 
@@ -105,14 +106,21 @@ def _normalize_config(config: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         config["poll_interval_ms"] = 600
 
-    config["auto_chat_ime_switch"] = bool(config.get("auto_chat_ime_switch", True))
+    config["auto_focus_mode"] = bool(config.get("auto_focus_mode", True))
+    config["auto_switch_english_ime"] = bool(
+        config.get("auto_switch_english_ime", True)
+    )
+    config["auto_chat_ime_switch"] = bool(
+        config.get("auto_chat_ime_switch", False)
+    )
     config["disable_sticky_keys"] = bool(config.get("disable_sticky_keys", True))
-    config["auto_high_perf_power"] = bool(config.get("auto_high_perf_power", True))
+    config["auto_high_perf_power"] = bool(
+        config.get("auto_high_perf_power", False)
+    )
+    config["block_win_key"] = bool(config.get("block_win_key", False))
+    config["mute_on_hide"] = bool(config.get("mute_on_hide", True))
     config["switch_to_disguise"] = bool(config.get("switch_to_disguise", True))
     config["start_minimized"] = bool(config.get("start_minimized", True))
-    config["autostart_default_applied"] = bool(
-        config.get("autostart_default_applied", False)
-    )
     if config.get("disguise_mode") not in ("last_work", "desktop", "process"):
         config["disguise_mode"] = "last_work"
     return config
@@ -135,7 +143,7 @@ def load_config() -> dict[str, Any]:
                     config = _normalize_config(config)
                     save_config(config)
                     LAST_MIGRATION_MESSAGE = (
-                        f"已为旧配置自动补全 {len(missing_keys)} 项 v1.2 默认优化配置"
+                        f"已为旧配置自动补全 {len(missing_keys)} 项 v1.3 默认安全配置"
                     )
                     return config
         except (OSError, json.JSONDecodeError):
