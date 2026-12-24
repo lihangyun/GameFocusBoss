@@ -8,12 +8,13 @@ import ctypes.wintypes as wintypes
 import datetime
 import logging
 import os
+import queue
 import signal
 import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox
-from typing import Any
+from typing import Any, Callable
 
 import pystray
 from PIL import Image, ImageDraw
@@ -118,6 +119,14 @@ class AppController:
         self._settings_win: SettingsWindow | None = None
         self._shutting_down = False
         self._last_tray_state = ""
+        # 供 WH_KEYBOARD_LL 低级键盘钩子零锁读取的无锁布尔快照，杜绝锁竞争导致卡顿
+        self._block_win_flag: bool = False
+        # 后台异步任务队列与工作线程，用于粘滞键与 powercfg 切换/还原
+        self._sys_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._sys_worker = threading.Thread(
+            target=self._sys_worker_loop, name="SysTweakWorker", daemon=True
+        )
+        self._sys_worker.start()
 
         self._win_blocker = WinKeyBlocker(should_block=self.should_block_win_key)
         self._hotkey_listener = GlobalHotkeyListener(
@@ -190,11 +199,66 @@ class AppController:
         with self._lock:
             return bool(self.manual_focus_override or self.game_foreground_active)
 
+    def _sync_block_win_flag(self) -> None:
+        """同步更新供 WH_KEYBOARD_LL 零锁读取的布尔快照。"""
+        if not self.config.get("block_win_key", True):
+            self._block_win_flag = False
+        else:
+            self._block_win_flag = bool(
+                self.manual_focus_override or self.game_foreground_active
+            )
+
+    def _enqueue_sys_task(self, fn: Callable[[], None]) -> None:
+        """将耗时系统调用（粘滞键 / powercfg）异步投递至后台工作线程。"""
+        try:
+            self._sys_queue.put_nowait(fn)
+        except Exception:
+            pass
+
+    def _sys_worker_loop(self) -> None:
+        while True:
+            try:
+                task = self._sys_queue.get(timeout=0.5)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    break
+                continue
+            if task is None:
+                break
+            try:
+                task()
+            except Exception as exc:
+                logger.debug("后台系统任务执行异常: %s", exc)
+
+    def _apply_enter_game_sys_tweaks(
+        self, disable_sticky: bool, auto_high_perf: bool
+    ) -> None:
+        if disable_sticky:
+            saved_flags = disable_sticky_keys_hotkey()
+            if saved_flags is not None:
+                with self._lock:
+                    self._saved_sticky_flags = saved_flags
+        if auto_high_perf:
+            cur_guid = get_active_power_scheme()
+            if cur_guid and cur_guid != HIGH_PERF_POWER_GUID:
+                if set_active_power_scheme(HIGH_PERF_POWER_GUID):
+                    with self._lock:
+                        self._saved_power_guid = cur_guid
+                else:
+                    self.add_log("未检测到高性能电源计划或切换失败，已跳过电源切换。")
+
+    def _apply_exit_game_sys_tweaks(
+        self, saved_sticky: int | None, saved_power: str
+    ) -> None:
+        if saved_sticky is not None or saved_power:
+            self._enqueue_sys_task(
+                lambda ss=saved_sticky, sp=saved_power: self._apply_exit_game_sys_tweaks(
+                    ss, sp
+                )
+            )
+
     def should_block_win_key(self) -> bool:
-        with self._lock:
-            if not self.config.get("block_win_key", True):
-                return False
-            return bool(self.manual_focus_override or self.game_foreground_active)
+        return self._block_win_flag
 
     def hidden_count(self) -> int:
         with self._lock:
@@ -331,8 +395,10 @@ class AppController:
         with self._lock:
             old_hotkey = str(self.config.get("boss_hotkey", ""))
             self.config = dict(new_config)
-            save_config(self.config)
+            cfg_snapshot = dict(self.config)
+            self._sync_block_win_flag()
             new_hotkey = str(self.config.get("boss_hotkey", "Ctrl+Alt+H"))
+        save_config(cfg_snapshot)
 
         ok, err = True, ""
         if (
@@ -357,6 +423,7 @@ class AppController:
         with self._lock:
             prev = self.is_focus_active()
             self.manual_focus_override = bool(enabled)
+            self._sync_block_win_flag()
             now = self.is_focus_active()
 
         if now != prev and self.config.get("focus_beep", False):
@@ -428,11 +495,13 @@ class AppController:
             for rec in hidden_now:
                 rec["muted"] = rec["pid"] in muted_pids
                 self.hidden_windows[rec["hwnd"]] = rec
-            save_recovery_state(list(self.hidden_windows.values()))
             self.game_foreground_active = False
             self.active_game_name = ""
             self._active_game_hwnd = 0
+            self._sync_block_win_flag()
             self._ime_sm.exit_game()
+            recovery_snapshot = list(self.hidden_windows.values())
+        save_recovery_state(recovery_snapshot)
 
         if switch_disguise:
             if disguise_mode == "last_work":
@@ -566,6 +635,7 @@ class AppController:
                     self.game_foreground_active = True
                     self.active_game_name = info.process_name
                     self._active_game_hwnd = info.hwnd
+                    self._sync_block_win_flag()
 
                 cur_hkl = get_window_hkl(info.hwnd) if auto_ime else 0
                 with self._lock:
@@ -576,20 +646,12 @@ class AppController:
                     )
                 if auto_ime and target_hkl and cur_hkl != target_hkl:
                     switch_window_hkl(info.hwnd, target_hkl)
-                if not prev_active:
-                    if disable_sticky:
-                        saved_flags = disable_sticky_keys_hotkey()
-                        if saved_flags is not None:
-                            with self._lock:
-                                self._saved_sticky_flags = saved_flags
-                    if auto_high_perf:
-                        cur_guid = get_active_power_scheme()
-                        if cur_guid and cur_guid != HIGH_PERF_POWER_GUID:
-                            if set_active_power_scheme(HIGH_PERF_POWER_GUID):
-                                with self._lock:
-                                    self._saved_power_guid = cur_guid
-                            else:
-                                self.add_log("未检测到高性能电源计划或切换失败，已跳过电源切换。")
+                if not prev_active and (disable_sticky or auto_high_perf):
+                    self._enqueue_sys_task(
+                        lambda ds=disable_sticky, ap=auto_high_perf: self._apply_enter_game_sys_tweaks(
+                            ds, ap
+                        )
+                    )
 
                 if not prev_active and beep_enabled:
                     play_beep(920, 65)
@@ -605,6 +667,7 @@ class AppController:
             self.game_foreground_active = False
             self.active_game_name = ""
             self._active_game_hwnd = 0
+            self._sync_block_win_flag()
             old_hkl = self._ime_sm.exit_game()
             auto_ime = bool(self.config.get("auto_switch_english_ime", True))
             saved_sticky = self._saved_sticky_flags
@@ -614,10 +677,12 @@ class AppController:
 
         if auto_ime and old_hkl and prev_hwnd and is_window_valid(prev_hwnd):
             switch_window_hkl(prev_hwnd, old_hkl)
-        if saved_sticky is not None:
-            set_sticky_keys_flags(saved_sticky)
-        if saved_power:
-            set_active_power_scheme(saved_power)
+        if saved_sticky is not None or saved_power:
+            self._enqueue_sys_task(
+                lambda ss=saved_sticky, sp=saved_power: self._apply_exit_game_sys_tweaks(
+                    ss, sp
+                )
+            )
 
         if beep_enabled:
             play_beep(600, 65)
@@ -676,10 +741,15 @@ class AppController:
             if self._shutting_down:
                 return
             self._shutting_down = True
+            self._block_win_flag = False
             saved_sticky = self._saved_sticky_flags
             self._saved_sticky_flags = None
             saved_power = self._saved_power_guid
             self._saved_power_guid = ""
+        try:
+            self._sys_queue.put_nowait(None)
+        except Exception:
+            pass
         try:
             if saved_sticky is not None:
                 set_sticky_keys_flags(saved_sticky)
