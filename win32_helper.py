@@ -1,6 +1,6 @@
 """基于 Python 标准库 ctypes 的 Windows 原生 API 封装。
 
-仅调用标准窗口管理、输入法切换、全局热键与低级键盘钩子接口，
+仅调用标准窗口管理、输入法切换、全局热键、轻量按键状态轮询与低级键盘钩子接口，
 绝不读取或修改任何游戏进程内存。
 """
 
@@ -35,6 +35,8 @@ WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
 
 WH_KEYBOARD_LL = 13
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
 
@@ -57,6 +59,7 @@ _SPECIAL_VK_MAP: dict[str, int] = {
     "SPACE": 0x20,
     "TAB": 0x09,
     "ENTER": 0x0D,
+    "RETURN": 0x0D,
     "BACKSPACE": 0x08,
     "INSERT": 0x2D,
     "DELETE": 0x2E,
@@ -64,16 +67,39 @@ _SPECIAL_VK_MAP: dict[str, int] = {
     "END": 0x23,
     "PGUP": 0x21,
     "PAGEUP": 0x21,
+    "PRIOR": 0x21,
     "PGDN": 0x22,
     "PAGEDOWN": 0x22,
+    "NEXT": 0x22,
     "UP": 0x26,
     "DOWN": 0x28,
     "LEFT": 0x25,
     "RIGHT": 0x27,
+    "PAUSE": 0x13,
+    "SCROLLLOCK": 0x91,
+    "GRAVE": 0xC0,
     "`": 0xC0,
     "~": 0xC0,
+    "MINUS": 0xBD,
     "-": 0xBD,
+    "EQUAL": 0xBB,
     "=": 0xBB,
+    "BRACKETLEFT": 0xDB,
+    "[": 0xDB,
+    "BRACKETRIGHT": 0xDD,
+    "]": 0xDD,
+    "BACKSLASH": 0xDC,
+    "\\": 0xDC,
+    "SEMICOLON": 0xBA,
+    ";": 0xBA,
+    "APOSTROPHE": 0xDE,
+    "'": 0xDE,
+    "COMMA": 0xBC,
+    ",": 0xBC,
+    "PERIOD": 0xBE,
+    ".": 0xBE,
+    "SLASH": 0xBF,
+    "/": 0xBF,
 }
 for _i in range(1, 13):
     _SPECIAL_VK_MAP[f"F{_i}"] = 0x6F + _i
@@ -141,6 +167,14 @@ def format_hotkey_display(hotkey_str: str) -> str:
             normalized.append("Shift")
         elif up in ("WIN", "SUPER", "META"):
             normalized.append("Win")
+        elif up in ("GRAVE", "~"):
+            normalized.append("`")
+        elif up == "PRIOR":
+            normalized.append("PageUp")
+        elif up == "NEXT":
+            normalized.append("PageDown")
+        elif up == "RETURN":
+            normalized.append("Enter")
         else:
             normalized.append(up)
     return "+".join(normalized)
@@ -192,6 +226,8 @@ if IS_WINDOWS:
         wintypes.LPARAM,
     ]
     user32.PostMessageW.restype = wintypes.BOOL
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
 else:
     user32 = None
     kernel32 = None
@@ -372,7 +408,6 @@ def show_desktop() -> None:
         shell = comtypes.client.CreateObject("Shell.Application")
         shell.MinimizeAll()
     except Exception:
-        # 兜底：通过 Shell_TrayWnd 发送 WM_COMMAND (419 = Minimize All)
         tray = user32.FindWindowW("Shell_TrayWnd", None)
         if tray:
             user32.PostMessageW(tray, 0x0111, 419, 0)
@@ -478,7 +513,6 @@ class WinKeyBlocker:
             WH_KEYBOARD_LL, self._hook_proc_ref, module_handle, 0
         )
         if not self._hook_handle:
-            # 某些环境下 hMod 传 None 更稳定
             self._hook_handle = user32.SetWindowsHookExW(
                 WH_KEYBOARD_LL, self._hook_proc_ref, None, 0
             )
@@ -496,6 +530,77 @@ class WinKeyBlocker:
             self._hook_proc_ref = None
 
 
+class MouseLRComboListener:
+    """轻量轮询鼠标左右键同时按下状态（零钩子侵入、不卡顿鼠标移动）。
+
+    具备边缘触发与防连发保护：触发后必须等待左右两键全部松开，
+    且超过冷却时间后才允许再次触发。
+    """
+
+    def __init__(
+        self,
+        on_trigger: Callable[[], None],
+        is_enabled: Callable[[], bool],
+        get_cooldown_ms: Callable[[], int],
+        is_paused: Callable[[], bool] | None = None,
+    ) -> None:
+        self._on_trigger = on_trigger
+        self._is_enabled = is_enabled
+        self._get_cooldown_ms = get_cooldown_ms
+        self._is_paused = is_paused or (lambda: False)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if not IS_WINDOWS:
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="MouseLRComboThread", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+
+    def _run(self) -> None:
+        armed = True
+        last_trigger = 0.0
+
+        while not self._stop_event.is_set():
+            if not self._is_enabled() or self._is_paused():
+                armed = True
+                self._stop_event.wait(timeout=0.1)
+                continue
+
+            try:
+                left_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+                right_down = bool(user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+            except Exception:
+                self._stop_event.wait(timeout=0.05)
+                continue
+
+            if not left_down and not right_down:
+                armed = True
+            elif left_down and right_down and armed:
+                now = time.monotonic()
+                cooldown_s = max(0.3, float(self._get_cooldown_ms()) / 1000.0)
+                if (now - last_trigger) >= cooldown_s:
+                    armed = False
+                    last_trigger = now
+                    try:
+                        self._on_trigger()
+                    except Exception as exc:
+                        logger.warning("鼠标左右键组合回调异常: %s", exc)
+
+            self._stop_event.wait(timeout=0.025)
+
+
 class GlobalHotkeyListener:
     """使用 Win32 RegisterHotKey 实现低占用、免误报的全局快捷键监听。"""
 
@@ -510,16 +615,27 @@ class GlobalHotkeyListener:
         self._last_error: str = ""
         self._current_hotkey: str = ""
 
+    @property
+    def is_registered(self) -> bool:
+        return self._register_ok and bool(self._thread and self._thread.is_alive())
+
+    @property
+    def current_hotkey(self) -> str:
+        return self._current_hotkey
+
     def start(self, hotkey_str: str) -> tuple[bool, str]:
         """启动或重新注册全局快捷键，返回 (是否成功, 错误信息)。"""
         self.stop()
         if not IS_WINDOWS:
-            self._current_hotkey = hotkey_str
+            self._current_hotkey = format_hotkey_display(hotkey_str)
+            self._register_ok = True
             return True, ""
 
         try:
             modifiers, vk = parse_hotkey(hotkey_str)
         except ValueError as exc:
+            self._register_ok = False
+            self._last_error = str(exc)
             return False, str(exc)
 
         self._ready.clear()
@@ -539,6 +655,7 @@ class GlobalHotkeyListener:
 
     def stop(self) -> None:
         if not IS_WINDOWS or not self._thread_id:
+            self._register_ok = False
             return
         try:
             user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
@@ -548,10 +665,10 @@ class GlobalHotkeyListener:
             self._thread.join(timeout=2.0)
         self._thread = None
         self._thread_id = 0
+        self._register_ok = False
 
     def _run(self, modifiers: int, vk: int) -> None:
         self._thread_id = int(kernel32.GetCurrentThreadId())
-        # 确保线程消息队列已创建
         msg = wintypes.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
 
@@ -560,7 +677,9 @@ class GlobalHotkeyListener:
         else:
             err = kernel32.GetLastError()
             self._register_ok = False
-            self._last_error = f"快捷键 {self._current_hotkey} 注册失败（可能已被其他程序占用，错误码 {err}）"
+            self._last_error = (
+                f"快捷键 {self._current_hotkey} 注册失败（可能已被其他程序占用，错误码 {err}）"
+            )
             self._ready.set()
             return
 
