@@ -127,7 +127,7 @@ class SettingsWindow:
         self._record_bind_id: str | None = None
         self._syncing = False
 
-        self.root.title("GameFocusBoss v1.2.1 - 游戏防打扰与老板键")
+        self.root.title("GameFocusBoss v1.3.0 - 游戏防打扰与老板键（零侵入版）")
         self.root.geometry("700x800")
         self.root.minsize(640, 680)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
@@ -319,7 +319,7 @@ class SettingsWindow:
         ).pack(anchor="w", pady=4)
         ttk.Checkbutton(
             tab_focus,
-            text="进游戏自动切换高性能电源计划（切出/退出自动还原）",
+            text="进游戏自动切换高性能电源计划（可选，默认关闭；带 ≥2s 防抖合并）",
             variable=self.var_auto_high_perf,
             command=self._auto_save,
         ).pack(anchor="w", pady=4)
@@ -327,7 +327,7 @@ class SettingsWindow:
         chat_ime_row.pack(fill="x", pady=(2, 0))
         ttk.Checkbutton(
             chat_ime_row,
-            text="聊天打字自动切换（Enter 切中文 / Enter·Esc 切回英文）",
+            text="聊天打字自动切换（可选，默认关闭；50Hz 轮询 Enter/Esc）",
             variable=self.var_auto_chat_ime,
             command=self._auto_save,
         ).pack(side="left")
@@ -345,7 +345,7 @@ class SettingsWindow:
 
         ttk.Checkbutton(
             tab_focus,
-            text="防打扰期间屏蔽左/右 Win 键（低级键盘钩子，防止误触开始菜单）",
+            text="防打扰期间屏蔽左/右 Win 键（可选，默认关闭；启用才挂 WH_KEYBOARD_LL）",
             variable=self.var_block_win,
             command=self._auto_save,
         ).pack(anchor="w", pady=4)
@@ -664,12 +664,12 @@ class SettingsWindow:
             self.var_auto_focus.set(bool(cfg.get("auto_focus_mode", True)))
             self.var_manual_focus.set(bool(self.controller.manual_focus_override))
             self.var_auto_ime.set(bool(cfg.get("auto_switch_english_ime", True)))
-            self.var_auto_chat_ime.set(bool(cfg.get("auto_chat_ime_switch", True)))
+            self.var_auto_chat_ime.set(bool(cfg.get("auto_chat_ime_switch", False)))
             self.var_disable_sticky.set(bool(cfg.get("disable_sticky_keys", True)))
-            self.var_auto_high_perf.set(bool(cfg.get("auto_high_perf_power", True)))
-            self.var_block_win.set(bool(cfg.get("block_win_key", True)))
+            self.var_auto_high_perf.set(bool(cfg.get("auto_high_perf_power", False)))
+            self.var_block_win.set(bool(cfg.get("block_win_key", False)))
             self.var_beep.set(bool(cfg.get("focus_beep", False)))
-            self.var_start_minimized.set(bool(cfg.get("start_minimized", False)))
+            self.var_start_minimized.set(bool(cfg.get("start_minimized", True)))
             self.var_autostart.set(is_autostart_enabled())
 
             hk = str(cfg.get("boss_hotkey", "Ctrl+Alt+H"))
@@ -680,8 +680,8 @@ class SettingsWindow:
             self.var_mouse_cooldown.set(str(cfg.get("mouse_lr_cooldown_ms", 800)))
 
             self.var_mute_on_hide.set(bool(cfg.get("mute_on_hide", True)))
-            self.var_switch_disguise.set(bool(cfg.get("switch_to_disguise", False)))
-            self.var_disguise_mode.set(str(cfg.get("disguise_mode", "desktop")))
+            self.var_switch_disguise.set(bool(cfg.get("switch_to_disguise", True)))
+            self.var_disguise_mode.set(str(cfg.get("disguise_mode", "last_work")))
             self.var_disguise_process.set(str(cfg.get("disguise_process", "chrome.exe")))
 
             self.listbox_procs.delete(0, tk.END)
