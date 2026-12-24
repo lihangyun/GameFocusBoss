@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import ctypes.wintypes as wintypes
 import datetime
 import logging
 import os
@@ -17,13 +18,18 @@ from typing import Any
 import pystray
 from PIL import Image, ImageDraw
 
+import config_manager
 from audio_helper import AudioController
 from config_manager import (
+    CONFIG_PATH,
     clear_recovery_state,
+    is_autostart_enabled,
     load_config,
     load_recovery_state,
+    open_config_dir,
     save_config,
     save_recovery_state,
+    set_autostart,
 )
 from gui import SettingsWindow
 from win32_helper import (
@@ -83,6 +89,7 @@ class AppController:
         self.manual_focus_override: bool = False
         self.game_foreground_active: bool = False
         self.active_game_name: str = ""
+        self.last_external_window: dict[str, Any] | None = None
         self._input_paused: bool = False
         self._saved_ime_hkl: dict[int, int] = {}
         self._active_game_hwnd: int = 0
@@ -123,6 +130,20 @@ class AppController:
                 self._root.after(0, lambda l=line: self._settings_win.append_log(l))
             except Exception:
                 pass
+
+    def get_last_external_window(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self.last_external_window) if self.last_external_window else None
+
+    def set_autostart_enabled(self, enabled: bool) -> tuple[bool, str]:
+        ok, msg = set_autostart(enabled)
+        self.add_log(msg)
+        return ok, msg
+
+    def open_config_folder(self) -> tuple[bool, str]:
+        ok, msg = open_config_dir()
+        self.add_log(msg)
+        return ok, msg
 
     def set_input_paused(self, paused: bool, restart_hotkey: bool = True) -> None:
         """录制快捷键期间暂停全局热键与鼠标组合触发。"""
@@ -177,7 +198,11 @@ class AppController:
         self._update_tray_icon(force=True)
 
         perm = "管理员" if is_admin() else "普通用户"
-        self.add_log(f"程序已启动（权限：{perm}）")
+        autostart_state = "已开启" if is_autostart_enabled() else "未开启"
+        self.add_log(f"程序已启动（权限：{perm}，开机自启动：{autostart_state}）")
+        self.add_log(f"持久化配置文件路径：{CONFIG_PATH}")
+        if config_manager.LAST_MIGRATION_MESSAGE:
+            self.add_log(f"迁移提示：{config_manager.LAST_MIGRATION_MESSAGE}")
         if ok:
             self.add_log(f"全局老板键注册成功：{hk}")
         else:
@@ -206,9 +231,12 @@ class AppController:
         return wins
 
     def apply_config(
-        self, new_config: dict[str, Any], force_rebind: bool = False
+        self,
+        new_config: dict[str, Any],
+        force_rebind: bool = False,
+        silent: bool = False,
     ) -> tuple[bool, str]:
-        """保存并立即应用新配置（支持热更新快捷键）。"""
+        """保存并立即应用新配置（支持热更新快捷键与静默自动保存）。"""
         with self._lock:
             old_hotkey = str(self.config.get("boss_hotkey", ""))
             self.config = dict(new_config)
@@ -223,7 +251,8 @@ class AppController:
         ):
             ok, err = self._hotkey_listener.start(new_hotkey)
             if ok:
-                self.add_log(f"全局老板键已更新并注册成功：{new_hotkey}")
+                if not silent:
+                    self.add_log(f"全局老板键已更新并注册成功：{new_hotkey}")
             else:
                 self.add_log(f"⚠ {err}")
 
@@ -401,12 +430,21 @@ class AppController:
             prev_hwnd = self._active_game_hwnd
             beep_enabled = bool(self.config.get("focus_beep", False))
 
+        info = get_foreground_window_info()
+        if info is not None and info.pid != os.getpid() and info.process_name:
+            with self._lock:
+                self.last_external_window = {
+                    "hwnd": info.hwnd,
+                    "pid": info.pid,
+                    "process_name": info.process_name,
+                    "title": info.title,
+                }
+
         if not auto_enabled:
             if prev_active:
                 self._exit_game_focus(prev_hwnd, beep_enabled)
             return
 
-        info = get_foreground_window_info()
         proc_key = info.process_name.lower().removesuffix(".exe") if info else ""
         is_target = bool(info and proc_key in targets)
 
@@ -539,10 +577,20 @@ def _acquire_single_instance_mutex() -> object | None:
     if not IS_WINDOWS:
         return True
     try:
-        mutex = ctypes.windll.kernel32.CreateMutexW(
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [
+            wintypes.LPVOID,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = wintypes.DWORD
+
+        mutex = kernel32.CreateMutexW(
             None, False, "Local\\GameFocusBoss_SingleInstance_Mutex"
         )
-        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
             return None
         return mutex
     except Exception:
