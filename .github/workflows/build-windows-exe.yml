@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Optional existing release tag to attach GameFocusBoss.exe to (e.g. release-1.0.0)"
+        description: "Optional existing release tag to attach GameFocusBoss.exe to (e.g. release-1.3.0)"
         required: false
         default: ""
 
@@ -36,7 +36,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Build single-file EXE
+      - name: Build single-file EXE (primary)
         run: |
           pyinstaller --noconfirm --clean --onefile --windowed --name "GameFocusBoss" `
             --hidden-import "pystray._win32" `
@@ -45,15 +45,42 @@ jobs:
             --hidden-import "comtypes.client" `
             main.py
 
+      - name: Build onedir green ZIP (optional)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --name "GameFocusBoss-onedir" `
+            --distpath "dist-onedir" `
+            --workpath "build-onedir" `
+            --hidden-import "pystray._win32" `
+            --hidden-import "pycaw" `
+            --hidden-import "comtypes" `
+            --hidden-import "comtypes.client" `
+            main.py
+          if (Test-Path "dist-onedir/GameFocusBoss-onedir") {
+            Compress-Archive -Path "dist-onedir/GameFocusBoss-onedir/*" -DestinationPath "dist/GameFocusBoss-onedir-win64.zip" -Force
+          }
+
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
           name: GameFocusBoss-Windows-EXE
           path: dist/GameFocusBoss.exe
 
-      - name: Attach EXE to GitHub Release
+      - name: Upload onedir ZIP artifact (optional)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameFocusBoss-Windows-OneDir-ZIP
+          path: dist/GameFocusBoss-onedir-win64.zip
+          if-no-files-found: ignore
+
+      - name: Attach assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag_name != '')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag_name || github.event.release.tag_name || github.ref_name }}
-          files: dist/GameFocusBoss.exe
+          files: |
+            dist/GameFocusBoss.exe
+            dist/GameFocusBoss-onedir-win64.zip
+          fail_on_unmatched_files: false
