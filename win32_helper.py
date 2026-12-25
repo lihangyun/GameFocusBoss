@@ -154,7 +154,14 @@ class ChatImeStateMachine:
         self.in_game: bool = False
         self.current_hwnd: int = 0
         self.saved_hkl: int = 0
+        self.switched_hwnd: int = 0
         self.chat_mode: bool = False
+
+    def set_en_hkl(self, en_hkl: int) -> None:
+        self.en_hkl = int(en_hkl) if en_hkl else 0
+
+    def mark_switched(self, hwnd: int) -> None:
+        self.switched_hwnd = int(hwnd) if hwnd else 0
 
     def enter_game(self, hwnd: int, current_hkl: int, fallback_zh_hkl: int = 0) -> int:
         """刚切入游戏窗口时记录原 HKL 并返回需要切换的英文 HKL（0 表示无需切换）。"""
@@ -201,7 +208,8 @@ class ChatImeStateMachine:
 
     def exit_game(self) -> int:
         """离开游戏焦点，返回需要还原的进入前 HKL（0 表示无需还原）。"""
-        restore = self.saved_hkl
+        restore = self.saved_hkl if self.switched_hwnd else 0
+        self.switched_hwnd = 0
         self.in_game = False
         self.current_hwnd = 0
         self.saved_hkl = 0
@@ -809,7 +817,19 @@ def get_english_us_hkl() -> int:
     """获取英语（美国）键盘布局句柄。"""
     if not IS_WINDOWS:
         return 0
-    return int(user32.LoadKeyboardLayoutW(EN_US_HKL_STR, KLF_ACTIVATE) or 0)
+    try:
+        count = int(user32.GetKeyboardLayoutList(0, None))
+        if count > 0:
+            arr_type = wintypes.HKL * count
+            arr = arr_type()
+            got = int(user32.GetKeyboardLayoutList(count, arr))
+            for i in range(max(0, got)):
+                hkl_val = int(arr[i] or 0)
+                if hkl_val and (hkl_val & 0xFFFF) == 0x0409:
+                    return hkl_val
+        return int(user32.LoadKeyboardLayoutW(EN_US_HKL_STR, 0) or 0)
+    except Exception:
+        return 0
 
 
 def switch_window_hkl(hwnd: int, hkl: int) -> bool:
