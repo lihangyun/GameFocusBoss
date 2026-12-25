@@ -105,9 +105,9 @@ class AppController:
         self._saved_power_guid: str = ""
         self._input_paused: bool = False
         self._active_game_hwnd: int = 0
-        self._en_us_hkl: int = get_english_us_hkl() if IS_WINDOWS else 0
-        self._fallback_zh_hkl: int = find_chinese_hkl() if IS_WINDOWS else 0
-        self._ime_sm = ChatImeStateMachine(en_hkl=self._en_us_hkl)
+        self._en_us_hkl: int = 0
+        self._fallback_zh_hkl: int = 0
+        self._ime_sm = ChatImeStateMachine(en_hkl=0)
 
         # {hwnd: {"pid": int, "proc_name": str, "title": str, "muted": bool}}
         self.hidden_windows: dict[int, dict[str, Any]] = {}
@@ -231,7 +231,10 @@ class AppController:
         else:
             self._mouse_combo_listener.stop()
 
-        if self.config.get("auto_switch_english_ime", True) and self.config.get(
+        if self.config.get("auto_switch_english_ime", False):
+            self._ensure_ime_hkls()
+
+        if self.config.get("auto_switch_english_ime", False) and self.config.get(
             "auto_chat_ime_switch", False
         ):
             self._chat_ime_listener.start()
@@ -345,11 +348,27 @@ class AppController:
         with self._lock:
             return len(self.hidden_windows)
 
+    def _ensure_ime_hkls(self) -> None:
+        """仅在显式启用自动切换英文输入法时懒加载 HKL，启动阶段绝不触碰系统输入法布局。"""
+        if not IS_WINDOWS:
+            return
+        with self._lock:
+            need_en = not self._en_us_hkl
+            need_zh = not self._fallback_zh_hkl
+        en_hkl = get_english_us_hkl() if need_en else 0
+        zh_hkl = find_chinese_hkl() if need_zh else 0
+        with self._lock:
+            if en_hkl and not self._en_us_hkl:
+                self._en_us_hkl = en_hkl
+                self._ime_sm.set_en_hkl(en_hkl)
+            if zh_hkl and not self._fallback_zh_hkl:
+                self._fallback_zh_hkl = zh_hkl
+
     def _is_chat_ime_listening(self) -> bool:
         with self._lock:
             if self._input_paused:
                 return False
-            if not self.config.get("auto_switch_english_ime", True):
+            if not self.config.get("auto_switch_english_ime", False):
                 return False
             if not self.config.get("auto_chat_ime_switch", False):
                 return False
@@ -393,7 +412,7 @@ class AppController:
 
     def get_ime_mode_label(self) -> str:
         with self._lock:
-            if not self.config.get("auto_switch_english_ime", True):
+            if not self.config.get("auto_switch_english_ime", False):
                 return ""
             if not self.config.get("auto_chat_ime_switch", False):
                 return ""
@@ -429,8 +448,10 @@ class AppController:
         win_hook_state = "已开启" if self.config.get("block_win_key", False) else "已关闭"
         chat_ime_state = "已开启" if self.config.get("auto_chat_ime_switch", False) else "已关闭"
         power_state = "已开启" if self.config.get("auto_high_perf_power", False) else "已关闭"
+        ime_state = "已开启" if self.config.get("auto_switch_english_ime", False) else "已关闭"
+        sticky_state = "已开启" if self.config.get("disable_sticky_keys", False) else "已关闭"
         self.add_log(
-            f"程序已启动 v1.3.0（权限：{perm}，开机自启：{autostart_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
+            f"程序已启动 v1.3.1（权限：{perm}，开机自启：{autostart_state}，英文IME：{ime_state}，粘滞键：{sticky_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
         )
         self.add_log(f"持久化配置文件路径：{CONFIG_PATH}")
         if config_manager.LAST_MIGRATION_MESSAGE:
@@ -566,7 +587,7 @@ class AppController:
         will_mute = bool(mute_on_hide and pids_to_mute)
         with self._lock:
             prev_game_hwnd = self._ime_sm.current_hwnd or self._active_game_hwnd
-            auto_ime = bool(self.config.get("auto_switch_english_ime", True))
+            auto_ime = bool(self.config.get("auto_switch_english_ime", False))
             for rec in hidden_now:
                 rec["muted"] = will_mute and (rec["pid"] in pids_to_mute)
                 self.hidden_windows[rec["hwnd"]] = rec
@@ -574,6 +595,7 @@ class AppController:
             self.active_game_name = ""
             self._active_game_hwnd = 0
             self._sync_block_win_flag()
+            switched_hwnd = self._ime_sm.switched_hwnd
             old_hkl = self._ime_sm.exit_game()
             recovery_snapshot = list(self.hidden_windows.values())
         if auto_ime and old_hkl and prev_game_hwnd and is_window_valid(prev_game_hwnd):
@@ -677,8 +699,8 @@ class AppController:
 
         with self._lock:
             auto_enabled = bool(self.config.get("auto_focus_mode", True))
-            auto_ime = bool(self.config.get("auto_switch_english_ime", True))
-            disable_sticky = bool(self.config.get("disable_sticky_keys", True))
+            auto_ime = bool(self.config.get("auto_switch_english_ime", False))
+            disable_sticky = bool(self.config.get("disable_sticky_keys", False))
             auto_high_perf = bool(self.config.get("auto_high_perf_power", False))
             targets = {
                 p.strip().lower().removesuffix(".exe")
@@ -723,15 +745,23 @@ class AppController:
                     self._active_game_hwnd = info.hwnd
                     self._sync_block_win_flag()
 
-                cur_hkl = get_window_hkl(info.hwnd) if auto_ime else 0
-                with self._lock:
-                    target_hkl = self._ime_sm.enter_game(
-                        info.hwnd,
-                        cur_hkl,
-                        fallback_zh_hkl=self._fallback_zh_hkl,
-                    )
-                if auto_ime and target_hkl and cur_hkl != target_hkl:
-                    switch_window_hkl(info.hwnd, target_hkl)
+                if auto_ime:
+                    self._ensure_ime_hkls()
+                    cur_hkl = get_window_hkl(info.hwnd)
+                    with self._lock:
+                        target_hkl = self._ime_sm.enter_game(
+                            info.hwnd,
+                            cur_hkl,
+                            fallback_zh_hkl=self._fallback_zh_hkl,
+                        )
+                    if target_hkl and cur_hkl != target_hkl:
+                        if switch_window_hkl(info.hwnd, target_hkl):
+                            with self._lock:
+                                self._ime_sm.mark_switched(info.hwnd)
+                else:
+                    with self._lock:
+                        self._ime_sm.in_game = True
+                        self._ime_sm.current_hwnd = info.hwnd
                 if not prev_active and (disable_sticky or auto_high_perf):
                     self._enqueue_sys_state(
                         {
@@ -756,14 +786,15 @@ class AppController:
             self.active_game_name = ""
             self._active_game_hwnd = 0
             self._sync_block_win_flag()
+            switched_hwnd = self._ime_sm.switched_hwnd
             old_hkl = self._ime_sm.exit_game()
-            auto_ime = bool(self.config.get("auto_switch_english_ime", True))
+            auto_ime = bool(self.config.get("auto_switch_english_ime", False))
             saved_sticky = self._saved_sticky_flags
             self._saved_sticky_flags = None
             saved_power = self._saved_power_guid
             self._saved_power_guid = ""
 
-        if auto_ime and old_hkl and prev_hwnd and is_window_valid(prev_hwnd):
+        if auto_ime and old_hkl and prev_hwnd and switched_hwnd == prev_hwnd and is_window_valid(prev_hwnd):
             switch_window_hkl(prev_hwnd, old_hkl)
         if saved_sticky is not None or saved_power:
             self._enqueue_sys_state(
@@ -783,8 +814,10 @@ class AppController:
     def _restore_all_imes(self) -> None:
         with self._lock:
             hwnd = self._ime_sm.current_hwnd or self._active_game_hwnd
+            switched_hwnd = self._ime_sm.switched_hwnd
             old_hkl = self._ime_sm.exit_game()
-        if old_hkl and hwnd and is_window_valid(hwnd):
+        auto_ime = bool(self.config.get("auto_switch_english_ime", False))
+        if auto_ime and old_hkl and hwnd and switched_hwnd == hwnd and is_window_valid(hwnd):
             switch_window_hkl(hwnd, old_hkl)
 
     def _tray_state_key(self) -> str:
