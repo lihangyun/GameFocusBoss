@@ -46,9 +46,22 @@ LEGACY_RECOVERY_STATE_PATH = get_legacy_app_dir() / ".hidden_state.json"
 
 LAST_MIGRATION_MESSAGE: str = ""
 
-# v1.3.0 零侵入默认配置：仅保留核心安全项默认开启，
-# 高存在感功能（Win键低级钩子、聊天输入法高频轮询、电源切换、鼠标双键轮询、开机自启）全部改为默认关闭（Opt-in）。
+# v1.3.1 配置版本：低于此版本的旧配置在加载时自动重置高侵入历史开关，杜绝升级残留。
+CURRENT_CONFIG_VERSION = 2
+
+LEGACY_RESET_KEYS = (
+    "block_win_key",
+    "auto_chat_ime_switch",
+    "auto_high_perf_power",
+    "mouse_lr_boss_trigger",
+    "auto_switch_english_ime",
+    "disable_sticky_keys",
+)
+
+# v1.3.1 纯零侵入默认配置：仅保留核心安全项（老板键 + 异步隐藏/恢复 + 异步静音 + 切回工作窗口）默认开启，
+# 其余所有非必要功能全部改为默认关闭（Opt-in）。
 DEFAULT_CONFIG: dict[str, Any] = {
+    "config_version": CURRENT_CONFIG_VERSION,
     "target_processes": [
         "DragonNest.exe",
         "GenshinImpact.exe",
@@ -57,9 +70,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "VALORANT-Win64-Shipping.exe",
     ],
     "auto_focus_mode": True,
-    "auto_switch_english_ime": True,
+    "auto_switch_english_ime": False,
     "auto_chat_ime_switch": False,
-    "disable_sticky_keys": True,
+    "disable_sticky_keys": False,
     "auto_high_perf_power": False,
     "block_win_key": False,
     "focus_beep": False,
@@ -108,12 +121,12 @@ def _normalize_config(config: dict[str, Any]) -> dict[str, Any]:
 
     config["auto_focus_mode"] = bool(config.get("auto_focus_mode", True))
     config["auto_switch_english_ime"] = bool(
-        config.get("auto_switch_english_ime", True)
+        config.get("auto_switch_english_ime", False)
     )
     config["auto_chat_ime_switch"] = bool(
         config.get("auto_chat_ime_switch", False)
     )
-    config["disable_sticky_keys"] = bool(config.get("disable_sticky_keys", True))
+    config["disable_sticky_keys"] = bool(config.get("disable_sticky_keys", False))
     config["auto_high_perf_power"] = bool(
         config.get("auto_high_perf_power", False)
     )
@@ -121,6 +134,10 @@ def _normalize_config(config: dict[str, Any]) -> dict[str, Any]:
     config["mute_on_hide"] = bool(config.get("mute_on_hide", True))
     config["switch_to_disguise"] = bool(config.get("switch_to_disguise", True))
     config["start_minimized"] = bool(config.get("start_minimized", True))
+    try:
+        config["config_version"] = int(config.get("config_version", CURRENT_CONFIG_VERSION))
+    except (TypeError, ValueError):
+        config["config_version"] = CURRENT_CONFIG_VERSION
     if config.get("disguise_mode") not in ("last_work", "desktop", "process"):
         config["disguise_mode"] = "last_work"
     return config
@@ -139,6 +156,18 @@ def load_config() -> dict[str, Any]:
             if isinstance(loaded, dict):
                 missing_keys = [k for k in DEFAULT_CONFIG if k not in loaded]
                 config.update(loaded)
+                try:
+                    raw_ver = int(loaded.get("config_version", 0))
+                except (TypeError, ValueError):
+                    raw_ver = 0
+                if raw_ver < CURRENT_CONFIG_VERSION:
+                    for key in LEGACY_RESET_KEYS:
+                        config[key] = False
+                    config["config_version"] = CURRENT_CONFIG_VERSION
+                    config = _normalize_config(config)
+                    save_config(config)
+                    LAST_MIGRATION_MESSAGE = "检测到旧版配置，已自动重置高侵入开关（Win键/聊天轮询/电源/鼠标双键/英文IME/粘滞键）为零侵入默认"
+                    return config
                 if missing_keys:
                     config = _normalize_config(config)
                     save_config(config)
