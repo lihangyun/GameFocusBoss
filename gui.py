@@ -127,7 +127,7 @@ class SettingsWindow:
         self._record_bind_id: str | None = None
         self._syncing = False
 
-        self.root.title("GameFocusBoss v1.3.0 - 游戏防打扰与老板键（零侵入版）")
+        self.root.title("GameFocusBoss v1.3.1 - 游戏防打扰与老板键（零侵入版）")
         self.root.geometry("700x800")
         self.root.minsize(640, 680)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
@@ -307,13 +307,13 @@ class SettingsWindow:
 
         ttk.Checkbutton(
             tab_focus,
-            text="切入游戏窗口时自动切一次纯英文（不在后台高频强抢输入法）",
+            text="切入游戏窗口时自动切一次纯英文（可选，默认关闭）",
             variable=self.var_auto_ime,
             command=self._auto_save,
         ).pack(anchor="w", pady=4)
         ttk.Checkbutton(
             tab_focus,
-            text="进游戏屏蔽 5 次 Shift 粘滞键弹窗（切出/退出自动还原）",
+            text="进游戏屏蔽 5 次 Shift 粘滞键弹窗（可选，默认关闭；切出/退出自动还原）",
             variable=self.var_disable_sticky,
             command=self._auto_save,
         ).pack(anchor="w", pady=4)
@@ -663,9 +663,9 @@ class SettingsWindow:
             cfg = self.controller.config
             self.var_auto_focus.set(bool(cfg.get("auto_focus_mode", True)))
             self.var_manual_focus.set(bool(self.controller.manual_focus_override))
-            self.var_auto_ime.set(bool(cfg.get("auto_switch_english_ime", True)))
+            self.var_auto_ime.set(bool(cfg.get("auto_switch_english_ime", False)))
             self.var_auto_chat_ime.set(bool(cfg.get("auto_chat_ime_switch", False)))
-            self.var_disable_sticky.set(bool(cfg.get("disable_sticky_keys", True)))
+            self.var_disable_sticky.set(bool(cfg.get("disable_sticky_keys", False)))
             self.var_auto_high_perf.set(bool(cfg.get("auto_high_perf_power", False)))
             self.var_block_win.set(bool(cfg.get("block_win_key", False)))
             self.var_beep.set(bool(cfg.get("focus_beep", False)))
