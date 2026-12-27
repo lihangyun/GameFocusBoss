@@ -127,7 +127,7 @@ class SettingsWindow:
         self._record_bind_id: str | None = None
         self._syncing = False
 
-        self.root.title("GameFocusBoss v1.3.1 - 游戏防打扰与老板键（零侵入版）")
+        self.root.title("GameFocusBoss v1.3.2 - 游戏防打扰与老板键（零侵入安全版）")
         self.root.geometry("700x800")
         self.root.minsize(640, 680)
         self.root.protocol("WM_DELETE_WINDOW", self.on_hide_to_tray)
@@ -153,6 +153,7 @@ class SettingsWindow:
         self.var_mouse_lr = tk.BooleanVar()
         self.var_mouse_cooldown = tk.StringVar(value="800")
 
+        self.var_minimize_only = tk.BooleanVar(value=True)
         self.var_mute_on_hide = tk.BooleanVar()
         self.var_switch_disguise = tk.BooleanVar()
         self.var_disguise_mode = tk.StringVar(value="desktop")
@@ -440,6 +441,19 @@ class SettingsWindow:
 
         ttk.Checkbutton(
             tab_boss,
+            text="仅最小化不隐藏（推荐：单次异步 SW_MINIMIZE，兼容切地图与反作弊）",
+            variable=self.var_minimize_only,
+            command=self._auto_save,
+        ).pack(anchor="w", pady=(2, 0))
+        ttk.Label(
+            tab_boss,
+            text="    警告：取消勾选将改用 SW_HIDE 彻底隐藏任务栏，可能触发部分游戏/反作弊（如龙之谷）静默退出。",
+            foreground="#b45309",
+            wraplength=580,
+        ).pack(anchor="w", pady=(0, 4))
+
+        ttk.Checkbutton(
+            tab_boss,
             text="隐藏游戏窗口时同步静音该游戏进程（避免藏了界面声音还在响）",
             variable=self.var_mute_on_hide,
             command=self._auto_save,
@@ -504,6 +518,11 @@ class SettingsWindow:
             diag_btns,
             text="一键恢复所有隐藏窗口",
             command=self._on_restore_all,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            diag_btns,
+            text="开玩前环境体检",
+            command=self._on_env_check,
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
             diag_btns,
@@ -679,6 +698,7 @@ class SettingsWindow:
             self.var_mouse_lr.set(bool(cfg.get("mouse_lr_boss_trigger", False)))
             self.var_mouse_cooldown.set(str(cfg.get("mouse_lr_cooldown_ms", 800)))
 
+            self.var_minimize_only.set(bool(cfg.get("minimize_only", True)))
             self.var_mute_on_hide.set(bool(cfg.get("mute_on_hide", True)))
             self.var_switch_disguise.set(bool(cfg.get("switch_to_disguise", True)))
             self.var_disguise_mode.set(str(cfg.get("disguise_mode", "last_work")))
@@ -837,6 +857,9 @@ class SettingsWindow:
         self.controller.toggle_boss_key(source="界面测试按钮")
         self.refresh_status()
 
+    def _on_env_check(self) -> None:
+        self.controller.run_env_check()
+
     def _on_restore_all(self) -> None:
         count = self.controller.restore_all_hidden()
         self.refresh_status()
@@ -877,6 +900,7 @@ class SettingsWindow:
                 "boss_hotkey": hotkey_fmt,
                 "mouse_lr_boss_trigger": bool(self.var_mouse_lr.get()),
                 "mouse_lr_cooldown_ms": cooldown_ms,
+                "minimize_only": bool(self.var_minimize_only.get()),
                 "mute_on_hide": bool(self.var_mute_on_hide.get()),
                 "switch_to_disguise": bool(self.var_switch_disguise.get()),
                 "disguise_mode": self.var_disguise_mode.get(),
