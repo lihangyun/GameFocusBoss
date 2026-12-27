@@ -726,53 +726,35 @@ def _is_fullscreen_or_borderless(hwnd: int) -> bool:
     return False
 
 
-def hide_window_with_detail(hwnd: int) -> tuple[bool, str]:
-    """100% 异步安全隐藏窗口（移除同步 ShowWindow 兜底，杜绝阻塞或死锁），返回 (成功, 详情)。"""
+
+def hide_window_with_detail(hwnd: int, minimize_only: bool = True) -> tuple[bool, str]:
+    """100% 异步单次非阻塞隐藏/最小化窗口（零重试、零 sleep、零轮询）。"""
     if not IS_WINDOWS:
         return False, "非 Windows 环境"
     if not is_window_valid(hwnd):
         return False, f"窗口句柄无效 (hwnd={hwnd})"
-
-    kernel32.SetLastError(0)
-    if _is_fullscreen_or_borderless(hwnd):
-        # 独占全屏/无边框游戏先异步最小化，再异步隐藏，避免残留黑屏或光标锁定
-        user32.ShowWindowAsync(hwnd, SW_MINIMIZE)
-        time.sleep(0.03)
-    user32.ShowWindowAsync(hwnd, SW_HIDE)
-    for _ in range(8):
-        if not user32.IsWindowVisible(hwnd):
-            return True, "ShowWindowAsync(SW_HIDE) 成功"
-        time.sleep(0.02)
-
-    err1 = int(kernel32.GetLastError())
-    if err1 == 0 and is_window_valid(hwnd):
-        # 再尝试一次异步最小化 + 隐藏（仍绝不调用同步 ShowWindow）
-        user32.ShowWindowAsync(hwnd, SW_MINIMIZE)
-        time.sleep(0.03)
-        user32.ShowWindowAsync(hwnd, SW_HIDE)
-        for _ in range(4):
-            if not user32.IsWindowVisible(hwnd):
-                return True, "ShowWindowAsync(SW_MINIMIZE + SW_HIDE) 成功"
-            time.sleep(0.02)
-
-    code = int(kernel32.GetLastError()) or err1
-    hint = "（常见原因：目标游戏消息泵繁忙或以管理员权限运行受 UIPI 限制；未执行同步 ShowWindow 以防卡死游戏）"
-    return False, f"异步隐藏后窗口仍可见，错误码={code} {hint}"
+    cmd = SW_MINIMIZE if minimize_only else SW_HIDE
+    label = "SW_MINIMIZE" if minimize_only else "SW_HIDE"
+    user32.ShowWindowAsync(hwnd, cmd)
+    return True, f"已发送异步 {label}"
 
 
-def hide_window(hwnd: int) -> bool:
-    """使用 SW_HIDE 安全隐藏窗口并从任务栏移除（不终止进程）。"""
-    ok, _ = hide_window_with_detail(hwnd)
+def hide_window(hwnd: int, minimize_only: bool = True) -> bool:
+    """使用单次非阻塞 ShowWindowAsync 安全最小化或隐藏窗口（不终止进程）。"""
+    ok, _ = hide_window_with_detail(hwnd, minimize_only=minimize_only)
     return ok
 
 
-def show_and_focus_window(hwnd: int) -> bool:
-    """异步恢复显示窗口并尝试将其切回前台焦点（不使用 AttachThreadInput，防止跨线程输入队列死锁）。"""
+def show_and_focus_window(hwnd: int, minimize_only: bool = True) -> bool:
+    """异步恢复窗口并尝试将其切回前台焦点。"""
     if not IS_WINDOWS or not is_window_valid(hwnd):
         return False
-    user32.ShowWindowAsync(hwnd, SW_SHOW)
-    if user32.IsIconic(hwnd):
+    if minimize_only:
         user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    else:
+        user32.ShowWindowAsync(hwnd, SW_SHOW)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindowAsync(hwnd, SW_RESTORE)
     try:
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
@@ -1262,3 +1244,107 @@ class ChatImeKeyListener:
             except Exception:
                 pass
             self._stop_event.wait(self._poll_interval)
+
+def check_target_memory_gb(target_processes) -> tuple[str, float]:
+    """只读检查目标游戏进程的最大 RSS 内存占用（GB），不使用 PROCESS_VM_READ，不执行任何写入。"""
+    targets = {
+        str(p).strip().lower() for p in (target_processes or []) if str(p).strip()
+    }
+    if not targets:
+        return "", 0.0
+    max_name = ""
+    max_bytes = 0
+    try:
+        for proc in psutil.process_iter(["name", "memory_info"]):
+            try:
+                name = str(proc.info.get("name") or "")
+                if name.lower() not in targets:
+                    continue
+                mem = proc.info.get("memory_info")
+                rss = int(getattr(mem, "rss", 0) or 0)
+                if rss > max_bytes:
+                    max_bytes = rss
+                    max_name = name
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception:
+        return "", 0.0
+    return max_name, max_bytes / (1024 ** 3)
+
+
+def run_pregame_env_check(target_processes) -> list[str]:
+    """严格只读的游戏前环境风险自检，返回提示信息列表（不修改任何系统设置或进程状态）。"""
+    warnings: list[str] = []
+
+    # (a) TUN 虚拟网卡代理检测（198.18.0.x 或 flclash/clash/tailscale 进程）
+    tun_ips: list[str] = []
+    try:
+        for _ifname, addrs in psutil.net_if_addrs().items():
+            for addr in addrs:
+                ip = str(getattr(addr, "address", "") or "")
+                if ip.startswith("198.18.0."):
+                    tun_ips.append(ip)
+    except Exception:
+        pass
+
+    running_names: set[str] = set()
+    try:
+        for proc in psutil.process_iter(["name"]):
+            try:
+                n = str(proc.info.get("name") or "").lower()
+                if n:
+                    running_names.add(n)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception:
+        pass
+
+    tun_procs = sorted(
+        n for n in running_names
+        if any(k in n for k in ("flclash", "clash", "tailscale"))
+    )
+    if tun_ips or tun_procs:
+        detail = []
+        if tun_ips:
+            detail.append(f"TUN IP: {', '.join(sorted(set(tun_ips)))}")
+        if tun_procs:
+            detail.append(f"进程: {', '.join(tun_procs)}")
+        warnings.append(f"检测到 TUN 代理/虚拟组网环境（{'；'.join(detail)}），可能增加网络波动或延迟")
+
+    # (b) 远程桌面/串流显示检测（gameviewer/parsec）
+    remote_procs = sorted(
+        n for n in running_names
+        if any(k in n for k in ("gameviewer", "parsec"))
+    )
+    if remote_procs:
+        warnings.append(
+            f"检测到远程显示/串流进程（{', '.join(remote_procs)}），可能影响帧率或键鼠延迟"
+        )
+
+    # (c) 只读检查 HKCU\System\GameConfigStore GameDVR_Enabled
+    if IS_WINDOWS:
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"System\GameConfigStore",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "GameDVR_Enabled")
+                if int(val) != 0:
+                    warnings.append(
+                        f"检测到 GameDVR_Enabled={val}（已开启），建议在 Windows 设置中关闭以减少游戏录屏开销"
+                    )
+        except OSError:
+            pass
+        except Exception:
+            pass
+
+    # (d) 目标游戏进程 RSS 内存占用（只读）
+    max_name, max_gb = check_target_memory_gb(target_processes)
+    if max_name:
+        warnings.append(f"当前目标进程 {max_name} 物理内存占用约 {max_gb:.2f} GB")
+
+    return warnings
