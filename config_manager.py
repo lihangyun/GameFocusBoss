@@ -46,8 +46,8 @@ LEGACY_RECOVERY_STATE_PATH = get_legacy_app_dir() / ".hidden_state.json"
 
 LAST_MIGRATION_MESSAGE: str = ""
 
-# v1.3.1 配置版本：低于此版本的旧配置在加载时自动重置高侵入历史开关，杜绝升级残留。
-CURRENT_CONFIG_VERSION = 2
+# v1.3.2 配置版本：v2->v3 保留用户手动开关，仅强制升级 minimize_only=True 并补充 dragonnestexws_x64.exe。
+CURRENT_CONFIG_VERSION = 3
 
 LEGACY_RESET_KEYS = (
     "block_win_key",
@@ -58,12 +58,13 @@ LEGACY_RESET_KEYS = (
     "disable_sticky_keys",
 )
 
-# v1.3.1 纯零侵入默认配置：仅保留核心安全项（老板键 + 异步隐藏/恢复 + 异步静音 + 切回工作窗口）默认开启，
+# v1.3.2 纯零侵入默认配置：仅保留核心安全项（老板键 + 异步隐藏/恢复 + 异步静音 + 切回工作窗口）默认开启，
 # 其余所有非必要功能全部改为默认关闭（Opt-in）。
 DEFAULT_CONFIG: dict[str, Any] = {
     "config_version": CURRENT_CONFIG_VERSION,
     "target_processes": [
         "DragonNest.exe",
+        "dragonnestexws_x64.exe",
         "GenshinImpact.exe",
         "YuanShen.exe",
         "cs2.exe",
@@ -79,6 +80,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "boss_hotkey": "Ctrl+Alt+H",
     "mouse_lr_boss_trigger": False,
     "mouse_lr_cooldown_ms": 800,
+    "minimize_only": True,
     "mute_on_hide": True,
     "switch_to_disguise": True,
     "disguise_mode": "last_work",  # "last_work" | "desktop" | "process"
@@ -131,6 +133,7 @@ def _normalize_config(config: dict[str, Any]) -> dict[str, Any]:
         config.get("auto_high_perf_power", False)
     )
     config["block_win_key"] = bool(config.get("block_win_key", False))
+    config["minimize_only"] = bool(config.get("minimize_only", True))
     config["mute_on_hide"] = bool(config.get("mute_on_hide", True))
     config["switch_to_disguise"] = bool(config.get("switch_to_disguise", True))
     config["start_minimized"] = bool(config.get("start_minimized", True))
@@ -161,12 +164,27 @@ def load_config() -> dict[str, Any]:
                 except (TypeError, ValueError):
                     raw_ver = 0
                 if raw_ver < CURRENT_CONFIG_VERSION:
-                    for key in LEGACY_RESET_KEYS:
-                        config[key] = False
+                    if raw_ver < 2:
+                        for key in LEGACY_RESET_KEYS:
+                            config[key] = False
+                    config["minimize_only"] = True
+                    procs = config.get("target_processes")
+                    if not isinstance(procs, list):
+                        procs = list(DEFAULT_CONFIG["target_processes"])
+                    if not any(
+                        str(p).strip().lower() == "dragonnestexws_x64.exe"
+                        for p in procs
+                    ):
+                        procs.append("dragonnestexws_x64.exe")
+                    config["target_processes"] = procs
                     config["config_version"] = CURRENT_CONFIG_VERSION
                     config = _normalize_config(config)
                     save_config(config)
-                    LAST_MIGRATION_MESSAGE = "检测到旧版配置，已自动重置高侵入开关（Win键/聊天轮询/电源/鼠标双键/英文IME/粘滞键）为零侵入默认"
+                    LAST_MIGRATION_MESSAGE = (
+                        "已升级配置至 v1.3.2：默认开启仅最小化模式并补充 dragonnestexws_x64.exe"
+                        if raw_ver >= 2
+                        else "检测到旧版配置，已重置高侵入开关为零侵入默认，并升级至 v1.3.2（默认仅最小化并补充 dragonnestexws_x64.exe）"
+                    )
                     return config
                 if missing_keys:
                     config = _normalize_config(config)
