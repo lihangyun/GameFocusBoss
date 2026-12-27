@@ -41,7 +41,9 @@ from win32_helper import (
     MouseLRComboListener,
     WinKeyBlocker,
     find_chinese_hkl,
+    check_target_memory_gb,
     find_windows_by_processes,
+    run_pregame_env_check,
     focus_disguise_process,
     get_english_us_hkl,
     get_foreground_window_info,
@@ -127,6 +129,11 @@ class AppController:
         self._sys_stop = False
         self._last_power_switch_ts: float = 0.0
         self._power_cooldown_s: float = 2.0
+        self._boss_busy: bool = False
+        self._last_boss_ts: float = 0.0
+        self._boss_cooldown_s: float = 0.8
+        self._last_mem_check_ts: float = 0.0
+        self._last_mem_warn_ts: float = 0.0
         self._sys_worker = threading.Thread(
             target=self._sys_worker_loop, name="SysTweakWorker", daemon=True
         )
@@ -450,8 +457,9 @@ class AppController:
         power_state = "已开启" if self.config.get("auto_high_perf_power", False) else "已关闭"
         ime_state = "已开启" if self.config.get("auto_switch_english_ime", False) else "已关闭"
         sticky_state = "已开启" if self.config.get("disable_sticky_keys", False) else "已关闭"
+        mode_state = "仅最小化" if self.config.get("minimize_only", True) else "SW_HIDE 隐藏"
         self.add_log(
-            f"程序已启动 v1.3.1（权限：{perm}，开机自启：{autostart_state}，英文IME：{ime_state}，粘滞键：{sticky_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
+            f"程序已启动 v1.3.2（老板键模式：{mode_state}，权限：{perm}，开机自启：{autostart_state}，英文IME：{ime_state}，粘滞键：{sticky_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
         )
         self.add_log(f"持久化配置文件路径：{CONFIG_PATH}")
         if config_manager.LAST_MIGRATION_MESSAGE:
@@ -531,20 +539,41 @@ class AppController:
 
     def toggle_boss_key(self, source: str = "快捷键") -> None:
         """老板键核心逻辑：若已有隐藏窗口则全部恢复，否则隐藏目标游戏窗口。"""
+        now = _time.monotonic()
         with self._lock:
+            if self._boss_busy:
+                return
+            if now - self._last_boss_ts < self._boss_cooldown_s:
+                return
+            self._boss_busy = True
+            self._last_boss_ts = now
             has_hidden = bool(self.hidden_windows)
 
-        self.add_log(f"收到老板键触发（来源：{source}）")
-        if has_hidden:
-            self.restore_all_hidden()
-        else:
-            self.hide_target_games()
+        try:
+            self.add_log(f"收到老板键触发（来源：{source}）")
+            if has_hidden:
+                self.restore_all_hidden()
+            else:
+                self.hide_target_games()
+        finally:
+            with self._lock:
+                self._boss_busy = False
+
+    def run_env_check(self) -> list[str]:
+        """执行开玩前只读环境体检并逐行写入日志。"""
+        with self._lock:
+            targets = list(self.config.get("target_processes", []))
+        lines = run_pregame_env_check(targets)
+        for line in lines:
+            self.add_log(line)
+        return lines
 
     def hide_target_games(self) -> int:
         """隐藏所有匹配目标进程列表的可见游戏窗口，并按需静音与切换焦点。"""
         with self._lock:
             targets = set(self.config.get("target_processes", []))
             mute_on_hide = bool(self.config.get("mute_on_hide", True))
+            minimize_only = bool(self.config.get("minimize_only", True))
             switch_disguise = bool(self.config.get("switch_to_disguise", False))
             disguise_mode = str(self.config.get("disguise_mode", "desktop"))
             disguise_proc = str(self.config.get("disguise_process", "")).strip()
@@ -562,7 +591,7 @@ class AppController:
         pids_to_mute: set[int] = set()
 
         for w in wins:
-            ok, detail = hide_window_with_detail(w.hwnd)
+            ok, detail = hide_window_with_detail(w.hwnd, minimize_only=minimize_only)
             if ok:
                 record = {
                     "hwnd": w.hwnd,
@@ -570,6 +599,7 @@ class AppController:
                     "proc_name": w.process_name,
                     "title": w.title,
                     "muted": False,
+                    "minimize_only": minimize_only,
                 }
                 hidden_now.append(record)
                 pids_to_mute.add(w.pid)
@@ -645,7 +675,7 @@ class AppController:
             if rec.get("muted") and pid:
                 pids_to_restore.add(pid)
             if hwnd and is_window_valid(hwnd):
-                if show_and_focus_window(hwnd):
+                if show_and_focus_window(hwnd, minimize_only=bool(rec.get("minimize_only", True))):
                     restored_count += 1
 
         if pids_to_restore:
@@ -776,6 +806,23 @@ class AppController:
 
                 self._update_tray_icon()
                 self._notify_ui_refresh()
+            else:
+                now = _time.monotonic()
+                if now - self._last_mem_check_ts >= 90.0:
+                    self._last_mem_check_ts = now
+                    mem_gb = check_target_memory_gb(targets)
+                    if mem_gb >= 4.5 and (now - self._last_mem_warn_ts >= 600.0):
+                        self._last_mem_warn_ts = now
+                        msg = (
+                            f"提示：{info.process_name} 当前内存占用约 {mem_gb:.1f} GB，"
+                            "建议在合适时机关注或重启游戏避免闪退（只读提示，不干扰游戏）。"
+                        )
+                        self.add_log(msg)
+                        if self._tray is not None:
+                            try:
+                                self._tray.notify(msg, "GameFocusBoss 内存提醒")
+                            except Exception:
+                                pass
         else:
             if prev_active:
                 self._exit_game_focus(prev_hwnd, beep_enabled)
