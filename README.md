@@ -2,6 +2,13 @@
 
 轻量、干净、零侵入的 Windows 游戏防打扰与一键隐藏游戏界面（老板键）小工具。
 
+## v1.3.4 修复说明
+
+- 修复 `show_and_focus_window()` 无条件发送 `SW_RESTORE` 导致已最大化的 Chrome/工作窗口切回时被取消最大化的 Bug：现在仅在 `IsIconic(hwnd)` 为真时才发 `SW_RESTORE`，已最大化且未最小化的窗口仅执行 `BringWindowToTop` + `SetForegroundWindow`。
+- 修复 `_recover_orphaned_windows()` 孤立窗口恢复时未透传 `minimize_only` 的问题。
+- 切回上一个工作窗口时新增可见性检查（隐藏到托盘且未最小化时回退至显示桌面）。
+- 补齐 `hide_target_games()` 中 `switched_hwnd == prev_game_hwnd` 保护，并调整 `shutdown()` 顺序为先恢复窗口再向音频线程发送停止哨兵。
+
 ## v1.3.3 热修复说明
 
 - 修复 `main.py` 顶部缺失 `import time as _time` 导致的 `NameError`（此前会造成老板键 `toggle_boss_key()` 隐藏/恢复失效以及前台内存检查静默跳过）。
