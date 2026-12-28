@@ -52,6 +52,8 @@ from win32_helper import (
     hide_window_with_detail,
     is_admin,
     is_window_valid,
+    is_window_iconic,
+    is_window_visible,
     play_beep,
     show_and_focus_window,
     show_desktop,
@@ -457,7 +459,7 @@ class AppController:
         sticky_state = "已开启" if self.config.get("disable_sticky_keys", False) else "已关闭"
         mode_state = "仅最小化" if self.config.get("minimize_only", True) else "SW_HIDE 隐藏"
         self.add_log(
-            f"程序已启动 v1.3.3（老板键模式：{mode_state}，权限：{perm}，开机自启：{autostart_state}，英文IME：{ime_state}，粘滞键：{sticky_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
+            f"程序已启动 v1.3.4（老板键模式：{mode_state}，权限：{perm}，开机自启：{autostart_state}，英文IME：{ime_state}，粘滞键：{sticky_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
         )
         self.add_log(f"持久化配置文件路径：{CONFIG_PATH}")
         if config_manager.LAST_MIGRATION_MESSAGE:
@@ -626,7 +628,7 @@ class AppController:
             switched_hwnd = self._ime_sm.switched_hwnd
             old_hkl = self._ime_sm.exit_game()
             recovery_snapshot = list(self.hidden_windows.values())
-        if auto_ime and old_hkl and prev_game_hwnd and is_window_valid(prev_game_hwnd):
+        if auto_ime and old_hkl and prev_game_hwnd and switched_hwnd == prev_game_hwnd and is_window_valid(prev_game_hwnd):
             switch_window_hkl(prev_game_hwnd, old_hkl)
         if will_mute:
             pids_snapshot = set(pids_to_mute)
@@ -638,7 +640,9 @@ class AppController:
                 with self._lock:
                     last_work = dict(self.last_work_window) if self.last_work_window else None
                 last_hwnd = int(last_work.get("hwnd", 0)) if last_work else 0
-                if last_hwnd and is_window_valid(last_hwnd):
+                if last_hwnd and is_window_valid(last_hwnd) and (
+                is_window_visible(last_hwnd) or is_window_iconic(last_hwnd)
+            ):
                     show_and_focus_window(last_hwnd)
                 else:
                     show_desktop()
@@ -700,7 +704,7 @@ class AppController:
             hwnd = int(rec.get("hwnd", 0))
             pid = int(rec.get("pid", 0))
             if hwnd and is_window_valid(hwnd):
-                show_and_focus_window(hwnd)
+                show_and_focus_window(hwnd, minimize_only=bool(rec.get("minimize_only", True)))
             if rec.get("muted") and pid:
                 pids.add(pid)
         if pids:
@@ -919,10 +923,6 @@ class AppController:
             self._sys_pending_state = None
             self._sys_cond.notify_all()
         try:
-            self._audio_queue.put_nowait(None)
-        except Exception:
-            pass
-        try:
             if saved_sticky is not None:
                 set_sticky_keys_flags(saved_sticky)
         except Exception:
@@ -956,6 +956,10 @@ class AppController:
             pass
         try:
             self.restore_all_hidden()
+        except Exception:
+            pass
+        try:
+            self._audio_queue.put_nowait(None)
         except Exception:
             pass
         try:
