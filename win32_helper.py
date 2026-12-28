@@ -574,6 +574,13 @@ def is_window_visible(hwnd: int) -> bool:
     return bool(user32.IsWindowVisible(hwnd))
 
 
+def is_window_iconic(hwnd: int) -> bool:
+    """判断窗口是否处于最小化状态。"""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    return bool(user32.IsIconic(hwnd))
+
+
 def get_foreground_window_info() -> WindowInfo | None:
     """获取当前前台窗口信息。"""
     if not IS_WINDOWS:
@@ -749,12 +756,10 @@ def show_and_focus_window(hwnd: int, minimize_only: bool = True) -> bool:
     """异步恢复窗口并尝试将其切回前台焦点。"""
     if not IS_WINDOWS or not is_window_valid(hwnd):
         return False
-    if minimize_only:
-        user32.ShowWindowAsync(hwnd, SW_RESTORE)
-    else:
+    if not minimize_only:
         user32.ShowWindowAsync(hwnd, SW_SHOW)
-        if user32.IsIconic(hwnd):
-            user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    if user32.IsIconic(hwnd):
+        user32.ShowWindowAsync(hwnd, SW_RESTORE)
     try:
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
