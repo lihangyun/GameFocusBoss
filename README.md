@@ -2,6 +2,12 @@
 
 轻量、干净、零侵入的 Windows 游戏防打扰与一键隐藏游戏界面（老板键）小工具。
 
+## v1.3.3 热修复说明
+
+- 修复 `main.py` 顶部缺失 `import time as _time` 导致的 `NameError`（此前会造成老板键 `toggle_boss_key()` 隐藏/恢复失效以及前台内存检查静默跳过）。
+- 修复 `_check_foreground_once()` 中 `check_target_memory_gb(targets)` 未解包 `(mem_name, mem_gb)` 二元组导致的 `TypeError`。
+- 补充发布前静态未定义名称检查与老板键/内存预警回归测试。
+
 ## v1.3.2 更新说明（仅最小化默认安全模式 + 防抖防重入 + 开玩前只读体检）
 
 - **默认仅最小化模式（`minimize_only: true`）**：老板键默认仅执行单次异步 `ShowWindowAsync(hwnd, SW_MINIMIZE)`，零重试、无 sleep 阻塞，兼容切地图加载与反作弊机制。
