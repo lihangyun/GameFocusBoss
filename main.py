@@ -12,6 +12,7 @@ import queue
 import signal
 import sys
 import threading
+import time as _time
 import tkinter as tk
 from tkinter import messagebox
 from typing import Any, Callable
@@ -277,7 +278,6 @@ class AppController:
             self._sys_cond.notify()
 
     def _sys_worker_loop(self) -> None:
-        import time as _time
 
         while True:
             with self._sys_cond:
@@ -320,7 +320,6 @@ class AppController:
     def _apply_enter_game_sys_tweaks(
         self, disable_sticky: bool, auto_high_perf: bool
     ) -> None:
-        import time as _time
 
         if disable_sticky:
             saved_flags = disable_sticky_keys_hotkey()
@@ -340,7 +339,6 @@ class AppController:
     def _apply_exit_game_sys_tweaks(
         self, saved_sticky: int | None, saved_power: str
     ) -> None:
-        import time as _time
 
         if saved_sticky is not None:
             set_sticky_keys_flags(saved_sticky)
@@ -459,7 +457,7 @@ class AppController:
         sticky_state = "已开启" if self.config.get("disable_sticky_keys", False) else "已关闭"
         mode_state = "仅最小化" if self.config.get("minimize_only", True) else "SW_HIDE 隐藏"
         self.add_log(
-            f"程序已启动 v1.3.2（老板键模式：{mode_state}，权限：{perm}，开机自启：{autostart_state}，英文IME：{ime_state}，粘滞键：{sticky_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
+            f"程序已启动 v1.3.3（老板键模式：{mode_state}，权限：{perm}，开机自启：{autostart_state}，英文IME：{ime_state}，粘滞键：{sticky_state}，Win键钩子：{win_hook_state}，聊天态轮询：{chat_ime_state}，电源切换：{power_state}）"
         )
         self.add_log(f"持久化配置文件路径：{CONFIG_PATH}")
         if config_manager.LAST_MIGRATION_MESSAGE:
@@ -810,11 +808,11 @@ class AppController:
                 now = _time.monotonic()
                 if now - self._last_mem_check_ts >= 90.0:
                     self._last_mem_check_ts = now
-                    mem_gb = check_target_memory_gb(targets)
-                    if mem_gb >= 4.5 and (now - self._last_mem_warn_ts >= 600.0):
+                    mem_name, mem_gb = check_target_memory_gb(targets)
+                    if mem_name and mem_gb >= 4.5 and (now - self._last_mem_warn_ts >= 600.0):
                         self._last_mem_warn_ts = now
                         msg = (
-                            f"提示：{info.process_name} 当前内存占用约 {mem_gb:.1f} GB，"
+                            f"提示：{mem_name} 当前内存占用约 {mem_gb:.1f} GB，"
                             "建议在合适时机关注或重启游戏避免闪退（只读提示，不干扰游戏）。"
                         )
                         self.add_log(msg)
